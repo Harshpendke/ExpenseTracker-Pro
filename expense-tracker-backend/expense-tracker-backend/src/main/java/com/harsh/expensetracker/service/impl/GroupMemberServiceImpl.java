@@ -1,0 +1,167 @@
+package com.harsh.expensetracker.service.impl;
+
+import com.harsh.expensetracker.dto.GroupMemberResponse;
+import com.harsh.expensetracker.entity.ExpenseGroup;
+import com.harsh.expensetracker.entity.GroupMember;
+import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.ResourceNotFoundException;
+import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.UserRepository;
+import com.harsh.expensetracker.service.GroupMemberService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+
+import java.util.List;
+
+@Service
+@RequiredArgsConstructor
+public class GroupMemberServiceImpl implements GroupMemberService {
+
+    private final GroupMemberRepository groupMemberRepository;
+    private final ExpenseGroupRepository expenseGroupRepository;
+    private final UserRepository userRepository;
+
+    private User getLoggedInUser() {
+
+        Authentication authentication =
+                SecurityContextHolder.getContext().getAuthentication();
+
+        String email = authentication.getName();
+
+        return userRepository.findByEmail(email)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException("User not found"));
+    }
+
+    private ExpenseGroup getGroup(Long groupId) {
+
+        return expenseGroupRepository.findById(groupId)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException(
+                                "Expense group not found"));
+    }
+
+    private void verifyCreator(
+            ExpenseGroup group,
+            User user) {
+
+        if (!group.getCreatedBy().getId()
+                .equals(user.getId())) {
+
+            throw new ResourceNotFoundException(
+                    "Expense group not found");
+        }
+    }
+
+    private GroupMemberResponse toResponse(
+            GroupMember member) {
+
+        return GroupMemberResponse.builder()
+                .id(member.getId())
+                .groupId(member.getGroup().getId())
+                .userId(member.getUser().getId())
+                .userName(member.getUser().getFullName())
+                .joinedAt(member.getJoinedAt())
+                .build();
+    }
+
+    @Override
+    public List<GroupMemberResponse> getGroupMembers(
+            Long groupId) {
+
+        User user = getLoggedInUser();
+
+        ExpenseGroup group = getGroup(groupId);
+
+        boolean isCreator =
+                group.getCreatedBy().getId()
+                        .equals(user.getId());
+
+        boolean isMember =
+                groupMemberRepository
+                        .existsByGroupAndUser(group, user);
+
+        if (!isCreator && !isMember) {
+            throw new ResourceNotFoundException(
+                    "Expense group not found");
+        }
+
+        return groupMemberRepository.findByGroup(group)
+                .stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
+    @Override
+    public GroupMemberResponse addMember(
+            Long groupId,
+            Long userId) {
+
+        User loggedInUser = getLoggedInUser();
+
+        ExpenseGroup group = getGroup(groupId);
+
+        verifyCreator(group, loggedInUser);
+
+        User userToAdd = userRepository.findById(userId)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException(
+                                "User not found"));
+
+        if (group.getCreatedBy().getId()
+                .equals(userToAdd.getId())) {
+
+            throw new RuntimeException(
+                    "Group creator is already a member");
+        }
+
+        if (groupMemberRepository
+                .existsByGroupAndUser(group, userToAdd)) {
+
+            throw new RuntimeException(
+                    "User is already a member");
+        }
+
+        GroupMember member = GroupMember.builder()
+                .group(group)
+                .user(userToAdd)
+                .build();
+
+        GroupMember savedMember =
+                groupMemberRepository.save(member);
+
+        return toResponse(savedMember);
+    }
+
+    @Override
+    public void removeMember(
+            Long groupId,
+            Long userId) {
+
+        User loggedInUser = getLoggedInUser();
+
+        ExpenseGroup group = getGroup(groupId);
+
+        verifyCreator(group, loggedInUser);
+
+        User userToRemove = userRepository.findById(userId)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException(
+                                "User not found"));
+
+        GroupMember member =
+                groupMemberRepository
+                        .findByGroupAndUser(
+                                group,
+                                userToRemove
+                        )
+                        .orElseThrow(() ->
+                                new ResourceNotFoundException(
+                                        "Group member not found"));
+
+        groupMemberRepository.delete(member);
+    }
+}
