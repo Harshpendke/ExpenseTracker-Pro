@@ -1,83 +1,99 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import api from "../services/api";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import api from "../services/api";
+import { getErrorMessage } from "../utils/format";
 
 function Login() {
-
+  const { isAuthenticated, login } = useAuth();
+  const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  const { login } = useAuth();
-  const navigate = useNavigate();
+  if (isAuthenticated) {
+    return <Navigate to="/dashboard" replace />;
+  }
 
-  const handleSubmit = async (e) => {
-
-    e.preventDefault();
+  const handleSubmit = async (event) => {
+    event.preventDefault();
     setError("");
+    setLoading(true);
 
     try {
-
-      const response = await api.post("/users/login", {
-        email,
-        password
-      });
-
+      const response = await api.post("/users/login", { email, password });
       const { token } = response.data;
 
       login(token, {
-        email: response.data.email
+        email: response.data.email,
       });
 
       navigate("/dashboard");
-
-    } catch (error) {
-
-      setError(
-        error.response?.data?.message ||
-        "Invalid email or password"
-      );
+    } catch (err) {
+      setError(getErrorMessage(err, "Invalid email or password"));
+    } finally {
+      setLoading(false);
     }
   };
 
   return (
-    <div>
-      <h1>ExpenseTracker-Pro</h1>
-
-      <h2>Login</h2>
-
-      {error && <p>{error}</p>}
-
-      <form onSubmit={handleSubmit}>
-
+    <div className="auth-screen">
+      <section className="auth-hero">
         <div>
-          <label>Email</label>
-
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
+          <p className="muted" style={{ color: "#99f6e4" }}>
+            ExpenseTracker-Pro
+          </p>
+          <h2>Track spending, budgets, and shared expenses in one place.</h2>
         </div>
+        <p style={{ maxWidth: 420, color: "#cbd5e1" }}>
+          Sign in with your backend account. Your JWT stays in this browser and
+          is sent on every protected request.
+        </p>
+      </section>
 
-        <div>
-          <label>Password</label>
+      <section className="auth-panel">
+        <div className="auth-card">
+          <h3>Sign in</h3>
+          <p className="muted">Use your existing ExpenseTracker-Pro account.</p>
 
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
+          {error && <p className="alert alert-error" style={{ marginTop: 16 }}>{error}</p>}
+
+          <form onSubmit={handleSubmit} className="form-grid" style={{ marginTop: 20 }}>
+            <div className="field">
+              <label htmlFor="email">Email</label>
+              <input
+                id="email"
+                className="input"
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="password">Password</label>
+              <input
+                id="password"
+                className="input"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </div>
+
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading ? "Signing in..." : "Login"}
+            </button>
+          </form>
+
+          <p className="muted" style={{ marginTop: 16 }}>
+            New here? <Link to="/register">Create an account</Link>
+          </p>
         </div>
-
-        <button type="submit">
-          Login
-        </button>
-
-      </form>
+      </section>
     </div>
   );
 }
