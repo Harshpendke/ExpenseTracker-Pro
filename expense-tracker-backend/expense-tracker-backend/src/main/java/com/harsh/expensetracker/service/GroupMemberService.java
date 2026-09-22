@@ -14,6 +14,11 @@ public interface GroupMemberService {
             Long userId
     );
 
+    GroupMemberResponse addMemberByEmail(
+            Long groupId,
+            String email
+    );
+
     void removeMember(
             Long groupId,
             Long userId

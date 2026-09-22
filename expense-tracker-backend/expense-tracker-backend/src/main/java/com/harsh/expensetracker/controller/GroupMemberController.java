@@ -41,6 +41,22 @@ public class GroupMemberController {
                 .body(member);
     }
 
+    @PostMapping("/{groupId}/members")
+    public ResponseEntity<GroupMemberResponse> addMemberByEmail(
+            @PathVariable Long groupId,
+            @RequestParam String email) {
+
+        GroupMemberResponse member =
+                groupMemberService.addMemberByEmail(
+                        groupId,
+                        email
+                );
+
+        return ResponseEntity
+                .status(HttpStatus.CREATED)
+                .body(member);
+    }
+
     @DeleteMapping("/{groupId}/members/{userId}")
     public ResponseEntity<Void> removeMember(
             @PathVariable Long groupId,

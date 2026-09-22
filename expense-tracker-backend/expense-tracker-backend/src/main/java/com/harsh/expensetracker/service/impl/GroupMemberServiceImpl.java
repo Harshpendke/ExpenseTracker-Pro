@@ -137,6 +137,47 @@ public class GroupMemberServiceImpl implements GroupMemberService {
     }
 
     @Override
+    public GroupMemberResponse addMemberByEmail(
+            Long groupId,
+            String email) {
+
+        User loggedInUser = getLoggedInUser();
+
+        ExpenseGroup group = getGroup(groupId);
+
+        verifyCreator(group, loggedInUser);
+
+        User userToAdd = userRepository.findByEmail(email)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException(
+                                "User not registered"));
+
+        if (group.getCreatedBy().getId()
+                .equals(userToAdd.getId())) {
+
+            throw new RuntimeException(
+                    "Group creator is already a member");
+        }
+
+        if (groupMemberRepository
+                .existsByGroupAndUser(group, userToAdd)) {
+
+            throw new RuntimeException(
+                    "User is already a member");
+        }
+
+        GroupMember member = GroupMember.builder()
+                .group(group)
+                .user(userToAdd)
+                .build();
+
+        GroupMember savedMember =
+                groupMemberRepository.save(member);
+
+        return toResponse(savedMember);
+    }
+
+    @Override
     public void removeMember(
             Long groupId,
             Long userId) {

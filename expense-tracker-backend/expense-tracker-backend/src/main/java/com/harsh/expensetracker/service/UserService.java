@@ -10,4 +10,6 @@ public interface UserService {
     UserResponse registerUser(UserRegistrationRequest request);
 
     LoginResponse loginUser(LoginRequest request);
+
+    UserResponse findUserByEmail(String email);
 }

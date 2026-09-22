@@ -77,4 +77,19 @@ public class UserServiceImpl implements UserService {
                 .token(token)
                 .build();
     }
+
+    @Override
+    public UserResponse findUserByEmail(String email) {
+
+        User user = userRepository.findByEmail(email)
+                .orElseThrow(() ->
+                        new RuntimeException("User not registered"));
+
+        return UserResponse.builder()
+                .id(user.getId())
+                .fullName(user.getFullName())
+                .email(user.getEmail())
+                .role(user.getRole())
+                .build();
+    }
 }

@@ -21,7 +21,8 @@ public class UserController {
     }
 
     @PostMapping("/register")
-    public ResponseEntity<UserResponse> registerUser(@RequestBody UserRegistrationRequest request) {
+    public ResponseEntity<UserResponse> registerUser(
+            @RequestBody UserRegistrationRequest request) {
 
         UserResponse response = userService.registerUser(request);
 
@@ -29,9 +30,19 @@ public class UserController {
     }
 
     @PostMapping("/login")
-    public ResponseEntity<LoginResponse> loginUser(@RequestBody LoginRequest request) {
+    public ResponseEntity<LoginResponse> loginUser(
+            @RequestBody LoginRequest request) {
 
         LoginResponse response = userService.loginUser(request);
+
+        return ResponseEntity.ok(response);
+    }
+
+    @GetMapping("/search")
+    public ResponseEntity<UserResponse> findUserByEmail(
+            @RequestParam String email) {
+
+        UserResponse response = userService.findUserByEmail(email);
 
         return ResponseEntity.ok(response);
     }
