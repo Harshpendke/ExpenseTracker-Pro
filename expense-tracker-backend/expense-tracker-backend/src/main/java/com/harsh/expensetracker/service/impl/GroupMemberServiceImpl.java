@@ -5,6 +5,7 @@ import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupMember;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
+import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.UserRepository;
@@ -114,14 +115,14 @@ public class GroupMemberServiceImpl implements GroupMemberService {
         if (group.getCreatedBy().getId()
                 .equals(userToAdd.getId())) {
 
-            throw new RuntimeException(
+            throw new UserAlreadyExistsException(
                     "Group creator is already a member");
         }
 
         if (groupMemberRepository
                 .existsByGroupAndUser(group, userToAdd)) {
 
-            throw new RuntimeException(
+            throw new UserAlreadyExistsException(
                     "User is already a member");
         }
 
@@ -155,14 +156,14 @@ public class GroupMemberServiceImpl implements GroupMemberService {
         if (group.getCreatedBy().getId()
                 .equals(userToAdd.getId())) {
 
-            throw new RuntimeException(
+            throw new UserAlreadyExistsException(
                     "Group creator is already a member");
         }
 
         if (groupMemberRepository
                 .existsByGroupAndUser(group, userToAdd)) {
 
-            throw new RuntimeException(
+            throw new UserAlreadyExistsException(
                     "User is already a member");
         }
 
@@ -186,12 +187,40 @@ public class GroupMemberServiceImpl implements GroupMemberService {
 
         ExpenseGroup group = getGroup(groupId);
 
-        verifyCreator(group, loggedInUser);
+        boolean isCreator =
+                group.getCreatedBy().getId()
+                        .equals(loggedInUser.getId());
 
-        User userToRemove = userRepository.findById(userId)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "User not found"));
+        boolean isRemovingSelf =
+                loggedInUser.getId()
+                        .equals(userId);
+
+        /*
+         * Creator can remove any member.
+         *
+         * Normal member can remove only themselves.
+         */
+        if (!isCreator && !isRemovingSelf) {
+
+            throw new RuntimeException(
+                    "Only the group creator can remove other members");
+        }
+
+        /*
+         * Creator cannot remove themselves
+         * using the member removal action.
+         */
+        if (isCreator && isRemovingSelf) {
+
+            throw new RuntimeException(
+                    "Group creator cannot leave the group");
+        }
+
+        User userToRemove =
+                userRepository.findById(userId)
+                        .orElseThrow(() ->
+                                new ResourceNotFoundException(
+                                        "User not found"));
 
         GroupMember member =
                 groupMemberRepository

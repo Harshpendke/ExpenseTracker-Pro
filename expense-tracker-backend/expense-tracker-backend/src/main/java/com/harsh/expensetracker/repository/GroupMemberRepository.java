@@ -14,6 +14,8 @@ public interface GroupMemberRepository extends JpaRepository<GroupMember, Long> 
 
     List<GroupMember> findByGroup(ExpenseGroup group);
 
+    List<GroupMember> findByUser(User user);
+
     Optional<GroupMember> findByGroupAndUser(
             ExpenseGroup group,
             User user

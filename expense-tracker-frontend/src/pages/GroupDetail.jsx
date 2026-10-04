@@ -47,7 +47,7 @@ function GroupDetail() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const [memberId, setMemberId] = useState("");
+  const [memberEmail, setMemberEmail] = useState("");
   const [memberError, setMemberError] = useState("");
   const [addingMember, setAddingMember] = useState(false);
   const [pendingMember, setPendingMember] = useState(null);
@@ -69,12 +69,14 @@ function GroupDetail() {
 
   const peopleOptions = useMemo(() => {
     const options = [];
+
     if (group?.createdById) {
       options.push({
         id: group.createdById,
         name: `${group.createdByName || "Creator"} (creator)`,
       });
     }
+
     members.forEach((member) => {
       if (!options.some((option) => option.id === member.userId)) {
         options.push({
@@ -83,19 +85,22 @@ function GroupDetail() {
         });
       }
     });
+
     return options;
   }, [group, members]);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
+
     try {
-      const [groupRes, memberRes, expenseRes, settlementRes] = await Promise.all([
-        getGroupById(groupId),
-        getGroupMembers(groupId),
-        getGroupExpenses(groupId),
-        getGroupSettlements(groupId),
-      ]);
+      const [groupRes, memberRes, expenseRes, settlementRes] =
+        await Promise.all([
+          getGroupById(groupId),
+          getGroupMembers(groupId),
+          getGroupExpenses(groupId),
+          getGroupSettlements(groupId),
+        ]);
 
       const groupData = groupRes.data;
       const expenseList = expenseRes.data || [];
@@ -111,6 +116,7 @@ function GroupDetail() {
           return [expense.id, splits.data || []];
         })
       );
+
       setSplitsByExpense(Object.fromEntries(splitEntries));
     } catch (err) {
       setError(getErrorMessage(err, "Failed to load group"));
@@ -127,9 +133,10 @@ function GroupDetail() {
     event.preventDefault();
     setAddingMember(true);
     setMemberError("");
+
     try {
-      await addGroupMember(groupId, memberId);
-      setMemberId("");
+      await addGroupMember(groupId, memberEmail);
+      setMemberEmail("");
       await load();
     } catch (err) {
       setMemberError(getErrorMessage(err, "Unable to add member"));
@@ -140,6 +147,7 @@ function GroupDetail() {
 
   const handleRemoveMember = async () => {
     setWorking(true);
+
     try {
       await removeGroupMember(groupId, pendingMember.userId);
       setPendingMember(null);
@@ -156,6 +164,7 @@ function GroupDetail() {
     event.preventDefault();
     setSavingExpense(true);
     setExpenseError("");
+
     try {
       await createGroupExpense(groupId, {
         title: expenseForm.title,
@@ -164,11 +173,14 @@ function GroupDetail() {
         description: expenseForm.description || null,
         date: expenseForm.date,
       });
+
       setExpenseModal(false);
       setExpenseForm(emptyExpense);
       await load();
     } catch (err) {
-      setExpenseError(getErrorMessage(err, "Unable to create shared expense"));
+      setExpenseError(
+        getErrorMessage(err, "Unable to create shared expense")
+      );
     } finally {
       setSavingExpense(false);
     }
@@ -176,6 +188,7 @@ function GroupDetail() {
 
   const handleDeleteExpense = async () => {
     setWorking(true);
+
     try {
       await deleteGroupExpense(groupId, pendingExpense.id);
       setPendingExpense(null);
@@ -192,11 +205,13 @@ function GroupDetail() {
     event.preventDefault();
     setSavingSplit(true);
     setSplitError("");
+
     try {
       await addExpenseSplit(groupId, splitExpense.id, {
         userId: Number(splitUserId),
         shareAmount: Number(shareAmount),
       });
+
       setSplitExpense(null);
       setSplitUserId("");
       setShareAmount("");
@@ -210,12 +225,14 @@ function GroupDetail() {
 
   const handleDeleteSplit = async () => {
     setWorking(true);
+
     try {
       await deleteExpenseSplit(
         groupId,
         pendingSplit.expenseId,
         pendingSplit.splitId
       );
+
       setPendingSplit(null);
       await load();
     } catch (err) {
@@ -250,9 +267,12 @@ function GroupDetail() {
           <p className="muted">
             <Link to="/groups">Groups</Link> / {group?.name}
           </p>
+
           <h2>{group?.name}</h2>
+
           <p>
-            Created by {group?.createdByName || `User #${group?.createdById}`} on{" "}
+            Created by{" "}
+            {group?.createdByName || `User #${group?.createdById}`} on{" "}
             {formatDateTime(group?.createdAt)}
           </p>
         </div>
@@ -263,28 +283,43 @@ function GroupDetail() {
       <section className="grid grid-2">
         <article className="card">
           <h3 className="section-title">Members</h3>
-          <form onSubmit={handleAddMember} className="toolbar" style={{ marginBottom: 16 }}>
+
+          <form
+            onSubmit={handleAddMember}
+            className="toolbar"
+            style={{ marginBottom: 16 }}
+          >
             <input
               className="input"
               style={{ maxWidth: 220 }}
-              placeholder="User ID"
-              value={memberId}
-              onChange={(e) => setMemberId(e.target.value)}
+              type="email"
+              placeholder="User email"
+              value={memberEmail}
+              onChange={(e) => setMemberEmail(e.target.value)}
               required
             />
-            <button type="submit" className="btn btn-primary" disabled={addingMember}>
+
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={addingMember}
+            >
               {addingMember ? "Adding..." : "Add member"}
             </button>
           </form>
+
           <p className="muted" style={{ marginBottom: 12 }}>
-            Members are added by numeric user ID. The backend has no user-search
-            endpoint, so enter the ID of an existing registered user.
+            Add an existing registered user by email address.
           </p>
-          {memberError && <p className="alert alert-error">{memberError}</p>}
+
+          {memberError && (
+            <p className="alert alert-error">{memberError}</p>
+          )}
+
           {members.length === 0 ? (
             <EmptyState
               title="No members listed"
-              message="The group creator is already included by the backend. Add other users by ID."
+              message="The group creator is already included by the backend. Add other registered users by email."
             />
           ) : (
             <div className="table-wrap">
@@ -297,12 +332,14 @@ function GroupDetail() {
                     <th></th>
                   </tr>
                 </thead>
+
                 <tbody>
                   {members.map((member) => (
                     <tr key={member.id}>
                       <td>{member.userName}</td>
                       <td>{member.userId}</td>
                       <td>{formatDateTime(member.joinedAt)}</td>
+
                       <td>
                         <button
                           type="button"
@@ -322,6 +359,7 @@ function GroupDetail() {
 
         <article className="card">
           <h3 className="section-title">Settlements</h3>
+
           {settlements.length === 0 ? (
             <EmptyState
               title="No settlements"
@@ -329,11 +367,15 @@ function GroupDetail() {
             />
           ) : (
             settlements.map((item, index) => (
-              <div key={`${item.fromUser}-${item.toUser}-${index}`} className="group-item">
+              <div
+                key={`${item.fromUser}-${item.toUser}-${index}`}
+                className="group-item"
+              >
                 <div>
                   <strong>{item.fromUser}</strong>
                   <p className="muted">pays {item.toUser}</p>
                 </div>
+
                 <strong>{formatCurrency(item.amount)}</strong>
               </div>
             ))
@@ -344,6 +386,7 @@ function GroupDetail() {
       <section className="card">
         <div className="page-header">
           <h3 className="section-title">Shared expenses</h3>
+
           <button
             type="button"
             className="btn btn-primary"
@@ -356,6 +399,7 @@ function GroupDetail() {
             Add shared expense
           </button>
         </div>
+
         {expenses.length === 0 ? (
           <EmptyState
             title="No shared expenses"
@@ -376,6 +420,7 @@ function GroupDetail() {
                   <th></th>
                 </tr>
               </thead>
+
               <tbody>
                 {expenses.map((expense) => (
                   <tr key={expense.id}>
@@ -384,8 +429,12 @@ function GroupDetail() {
                     <td>{expense.category || "—"}</td>
                     <td>{expense.description || "—"}</td>
                     <td>{formatDate(expense.date)}</td>
-                    <td>{expense.paidByName || `User #${expense.paidById}`}</td>
+                    <td>
+                      {expense.paidByName ||
+                        `User #${expense.paidById}`}
+                    </td>
                     <td>{group?.name}</td>
+
                     <td>
                       <div className="row-actions">
                         <button
@@ -394,12 +443,15 @@ function GroupDetail() {
                           onClick={() => {
                             setSplitExpense(expense);
                             setSplitError("");
-                            setSplitUserId(peopleOptions[0]?.id?.toString() || "");
+                            setSplitUserId(
+                              peopleOptions[0]?.id?.toString() || ""
+                            );
                             setShareAmount("");
                           }}
                         >
                           Split
                         </button>
+
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
@@ -419,20 +471,29 @@ function GroupDetail() {
 
       <section className="card">
         <h3 className="section-title">Expense splits</h3>
+
         {expenses.length === 0 ? (
-          <EmptyState title="Nothing to split" message="Create a shared expense first." />
+          <EmptyState
+            title="Nothing to split"
+            message="Create a shared expense first."
+          />
         ) : (
           expenses.map((expense) => {
             const splits = splitsByExpense[expense.id] || [];
+
             return (
               <div key={expense.id} style={{ marginBottom: 24 }}>
                 <strong>
                   {expense.title} · {formatCurrency(expense.amount)}
                 </strong>
+
                 {splits.length === 0 ? (
                   <p className="muted">No splits yet.</p>
                 ) : (
-                  <div className="table-wrap" style={{ marginTop: 8 }}>
+                  <div
+                    className="table-wrap"
+                    style={{ marginTop: 8 }}
+                  >
                     <table>
                       <thead>
                         <tr>
@@ -442,14 +503,20 @@ function GroupDetail() {
                           <th></th>
                         </tr>
                       </thead>
+
                       <tbody>
                         {splits.map((split) => (
                           <tr key={split.id}>
                             <td>{splitPersonName(split)}</td>
-                            <td>{formatCurrency(split.shareAmount)}</td>
+
+                            <td>
+                              {formatCurrency(split.shareAmount)}
+                            </td>
+
                             <td className="muted">
                               User ID {splitPersonId(split) ?? "—"}
                             </td>
+
                             <td>
                               <button
                                 type="button"
@@ -478,26 +545,39 @@ function GroupDetail() {
       </section>
 
       {expenseModal && (
-        <Modal title="Add shared expense" onClose={() => setExpenseModal(false)}>
-          {expenseError && <p className="alert alert-error">{expenseError}</p>}
+        <Modal
+          title="Add shared expense"
+          onClose={() => setExpenseModal(false)}
+        >
+          {expenseError && (
+            <p className="alert alert-error">{expenseError}</p>
+          )}
+
           <p className="muted" style={{ marginBottom: 12 }}>
             Paid by is assigned by the backend to your signed-in account.
           </p>
+
           <form onSubmit={handleCreateExpense} className="form-grid">
             <div className="field">
               <label htmlFor="title">Title</label>
+
               <input
                 id="title"
                 className="input"
                 value={expenseForm.title}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, title: e.target.value })
+                  setExpenseForm({
+                    ...expenseForm,
+                    title: e.target.value,
+                  })
                 }
                 required
               />
             </div>
+
             <div className="field">
               <label htmlFor="amount">Amount</label>
+
               <input
                 id="amount"
                 className="input"
@@ -506,47 +586,66 @@ function GroupDetail() {
                 step="0.01"
                 value={expenseForm.amount}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, amount: e.target.value })
+                  setExpenseForm({
+                    ...expenseForm,
+                    amount: e.target.value,
+                  })
                 }
                 required
               />
             </div>
+
             <div className="field">
               <label htmlFor="category">Category</label>
+
               <input
                 id="category"
                 className="input"
                 value={expenseForm.category}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, category: e.target.value })
+                  setExpenseForm({
+                    ...expenseForm,
+                    category: e.target.value,
+                  })
                 }
               />
             </div>
+
             <div className="field">
               <label htmlFor="description">Description</label>
+
               <textarea
                 id="description"
                 className="textarea"
                 rows="3"
                 value={expenseForm.description}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, description: e.target.value })
+                  setExpenseForm({
+                    ...expenseForm,
+                    description: e.target.value,
+                  })
                 }
               />
             </div>
+
             <div className="field">
               <label htmlFor="date">Date</label>
+
               <input
                 id="date"
                 className="input"
                 type="date"
                 value={expenseForm.date}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, date: e.target.value })
+                  setExpenseForm({
+                    ...expenseForm,
+                    date: e.target.value,
+                  })
                 }
                 required
               />
             </div>
+
             <div className="form-actions">
               <button
                 type="button"
@@ -555,7 +654,12 @@ function GroupDetail() {
               >
                 Cancel
               </button>
-              <button type="submit" className="btn btn-primary" disabled={savingExpense}>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={savingExpense}
+              >
                 {savingExpense ? "Saving..." : "Save"}
               </button>
             </div>
@@ -568,10 +672,14 @@ function GroupDetail() {
           title={`Add split for ${splitExpense.title}`}
           onClose={() => setSplitExpense(null)}
         >
-          {splitError && <p className="alert alert-error">{splitError}</p>}
+          {splitError && (
+            <p className="alert alert-error">{splitError}</p>
+          )}
+
           <form onSubmit={handleAddSplit} className="form-grid">
             <div className="field">
               <label htmlFor="splitUser">Person</label>
+
               <select
                 id="splitUser"
                 className="select"
@@ -580,6 +688,7 @@ function GroupDetail() {
                 required
               >
                 <option value="">Select a person</option>
+
                 {peopleOptions.map((person) => (
                   <option key={person.id} value={person.id}>
                     {person.name} (ID {person.id})
@@ -587,8 +696,10 @@ function GroupDetail() {
                 ))}
               </select>
             </div>
+
             <div className="field">
               <label htmlFor="shareAmount">Share amount</label>
+
               <input
                 id="shareAmount"
                 className="input"
@@ -600,6 +711,7 @@ function GroupDetail() {
                 required
               />
             </div>
+
             <div className="form-actions">
               <button
                 type="button"
@@ -608,7 +720,12 @@ function GroupDetail() {
               >
                 Cancel
               </button>
-              <button type="submit" className="btn btn-primary" disabled={savingSplit}>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={savingSplit}
+              >
                 {savingSplit ? "Saving..." : "Add split"}
               </button>
             </div>
