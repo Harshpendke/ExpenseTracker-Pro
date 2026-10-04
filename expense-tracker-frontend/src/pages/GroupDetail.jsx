@@ -23,7 +23,6 @@ import {
   formatDate,
   formatDateTime,
   getErrorMessage,
-  splitPersonId,
   splitPersonName,
 } from "../utils/format";
 
@@ -495,47 +494,42 @@ function GroupDetail() {
                     style={{ marginTop: 8 }}
                   >
                     <table>
-                      <thead>
-                        <tr>
-                          <th>Person</th>
-                          <th>Amount</th>
-                          <th>Split info</th>
-                          <th></th>
-                        </tr>
-                      </thead>
+  <thead>
+    <tr>
+      <th>Person</th>
+      <th>Amount</th>
+      <th></th>
+    </tr>
+  </thead>
 
-                      <tbody>
-                        {splits.map((split) => (
-                          <tr key={split.id}>
-                            <td>{splitPersonName(split)}</td>
+  <tbody>
+    {splits.map((split) => (
+      <tr key={split.id}>
+        <td>{splitPersonName(split)}</td>
 
-                            <td>
-                              {formatCurrency(split.shareAmount)}
-                            </td>
+        <td>
+          {formatCurrency(split.shareAmount)}
+        </td>
 
-                            <td className="muted">
-                              User ID {splitPersonId(split) ?? "—"}
-                            </td>
-
-                            <td>
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                onClick={() =>
-                                  setPendingSplit({
-                                    expenseId: expense.id,
-                                    splitId: split.id,
-                                    name: splitPersonName(split),
-                                  })
-                                }
-                              >
-                                Remove
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+        <td>
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() =>
+              setPendingSplit({
+                expenseId: expense.id,
+                splitId: split.id,
+                name: splitPersonName(split),
+              })
+            }
+          >
+            Remove
+          </button>
+        </td>
+      </tr>
+    ))}
+  </tbody>
+</table>
                   </div>
                 )}
               </div>
@@ -691,7 +685,7 @@ function GroupDetail() {
 
                 {peopleOptions.map((person) => (
                   <option key={person.id} value={person.id}>
-                    {person.name} (ID {person.id})
+                    {person.name}
                   </option>
                 ))}
               </select>
