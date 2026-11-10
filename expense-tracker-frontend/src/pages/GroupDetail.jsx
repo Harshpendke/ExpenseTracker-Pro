@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 import ConfirmDialog from "../components/common/ConfirmDialog";
 import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
@@ -37,8 +38,19 @@ const emptyExpense = {
 function GroupDetail() {
   const { id } = useParams();
   const groupId = Number(id);
+  const { user } = useAuth();
+  const navigate = useNavigate();
 
   const [group, setGroup] = useState(null);
+
+  const isCreator =
+    Number(user?.id) === Number(group?.createdById);
+
+  useEffect(() => {
+    console.log("Logged-in User:", user);
+    console.log("Group Details:", group);
+  }, [user, group]);
+
   const [members, setMembers] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [splitsByExpense, setSplitsByExpense] = useState({});
@@ -50,6 +62,7 @@ function GroupDetail() {
   const [memberError, setMemberError] = useState("");
   const [addingMember, setAddingMember] = useState(false);
   const [pendingMember, setPendingMember] = useState(null);
+  const [pendingLeave, setPendingLeave] = useState(false);
 
   const [expenseModal, setExpenseModal] = useState(false);
   const [expenseForm, setExpenseForm] = useState(emptyExpense);
@@ -154,6 +167,21 @@ function GroupDetail() {
     } catch (err) {
       setError(getErrorMessage(err, "Unable to remove member"));
       setPendingMember(null);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleLeaveGroup = async () => {
+    setWorking(true);
+
+    try {
+      await removeGroupMember(groupId, user.id);
+      setPendingLeave(false);
+      navigate("/groups");
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to leave group"));
+      setPendingLeave(false);
     } finally {
       setWorking(false);
     }
@@ -269,6 +297,17 @@ function GroupDetail() {
 
           <h2>{group?.name}</h2>
 
+          {!isCreator && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => setPendingLeave(true)}
+              style={{ marginTop: 12 }}
+            >
+              Leave Group
+            </button>
+          )}
+
           <p>
             Created by{" "}
             {group?.createdByName || `User #${group?.createdById}`} on{" "}
@@ -283,36 +322,40 @@ function GroupDetail() {
         <article className="card">
           <h3 className="section-title">Members</h3>
 
-          <form
-            onSubmit={handleAddMember}
-            className="toolbar"
-            style={{ marginBottom: 16 }}
-          >
-            <input
-              className="input"
-              style={{ maxWidth: 220 }}
-              type="email"
-              placeholder="User email"
-              value={memberEmail}
-              onChange={(e) => setMemberEmail(e.target.value)}
-              required
-            />
+          {isCreator && (
+            <>
+              <form
+                onSubmit={handleAddMember}
+                className="toolbar"
+                style={{ marginBottom: 16 }}
+              >
+                <input
+                  className="input"
+                  style={{ maxWidth: 220 }}
+                  type="email"
+                  placeholder="User email"
+                  value={memberEmail}
+                  onChange={(e) => setMemberEmail(e.target.value)}
+                  required
+                />
 
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={addingMember}
-            >
-              {addingMember ? "Adding..." : "Add member"}
-            </button>
-          </form>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={addingMember}
+                >
+                  {addingMember ? "Adding..." : "Add member"}
+                </button>
+              </form>
 
-          <p className="muted" style={{ marginBottom: 12 }}>
-            Add an existing registered user by email address.
-          </p>
+              <p className="muted" style={{ marginBottom: 12 }}>
+                Add an existing registered user by email address.
+              </p>
 
-          {memberError && (
-            <p className="alert alert-error">{memberError}</p>
+              {memberError && (
+                <p className="alert alert-error">{memberError}</p>
+              )}
+            </>
           )}
 
           {members.length === 0 ? (
@@ -340,13 +383,15 @@ function GroupDetail() {
                       <td>{formatDateTime(member.joinedAt)}</td>
 
                       <td>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={() => setPendingMember(member)}
-                        >
-                          Remove
-                        </button>
+                        {isCreator && (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => setPendingMember(member)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -494,42 +539,42 @@ function GroupDetail() {
                     style={{ marginTop: 8 }}
                   >
                     <table>
-  <thead>
-    <tr>
-      <th>Person</th>
-      <th>Amount</th>
-      <th></th>
-    </tr>
-  </thead>
+                      <thead>
+                        <tr>
+                          <th>Person</th>
+                          <th>Amount</th>
+                          <th></th>
+                        </tr>
+                      </thead>
 
-  <tbody>
-    {splits.map((split) => (
-      <tr key={split.id}>
-        <td>{splitPersonName(split)}</td>
+                      <tbody>
+                        {splits.map((split) => (
+                          <tr key={split.id}>
+                            <td>{splitPersonName(split)}</td>
 
-        <td>
-          {formatCurrency(split.shareAmount)}
-        </td>
+                            <td>
+                              {formatCurrency(split.shareAmount)}
+                            </td>
 
-        <td>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            onClick={() =>
-              setPendingSplit({
-                expenseId: expense.id,
-                splitId: split.id,
-                name: splitPersonName(split),
-              })
-            }
-          >
-            Remove
-          </button>
-        </td>
-      </tr>
-    ))}
-  </tbody>
-</table>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                onClick={() =>
+                                  setPendingSplit({
+                                    expenseId: expense.id,
+                                    splitId: split.id,
+                                    name: splitPersonName(split),
+                                  })
+                                }
+                              >
+                                Remove
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>
@@ -734,6 +779,16 @@ function GroupDetail() {
           loading={working}
           onCancel={() => setPendingMember(null)}
           onConfirm={handleRemoveMember}
+        />
+      )}
+
+      {pendingLeave && (
+        <ConfirmDialog
+          title="Leave Group"
+          message="Are you sure you want to leave this group?"
+          loading={working}
+          onCancel={() => setPendingLeave(false)}
+          onConfirm={handleLeaveGroup}
         />
       )}
 

@@ -73,6 +73,7 @@ public class UserServiceImpl implements UserService {
 
         return LoginResponse.builder()
                 .message("Login Successful")
+                .userId(user.getId())
                 .email(user.getEmail())
                 .token(token)
                 .build();
