@@ -6,6 +6,7 @@ import com.harsh.expensetracker.dto.UserRegistrationRequest;
 import com.harsh.expensetracker.dto.UserResponse;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.InvalidCredentialsException;
+import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.security.JwtService;
@@ -84,7 +85,7 @@ public class UserServiceImpl implements UserService {
 
         User user = userRepository.findByEmail(email)
                 .orElseThrow(() ->
-                        new RuntimeException("User not registered"));
+                        new ResourceNotFoundException("User not registered"));
 
         return UserResponse.builder()
                 .id(user.getId())

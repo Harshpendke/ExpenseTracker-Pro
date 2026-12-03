@@ -3,11 +3,11 @@ package com.harsh.expensetracker.service.impl;
 import com.harsh.expensetracker.dto.GroupResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
-import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.GroupMember;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import jakarta.persistence.EntityManager;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
@@ -33,6 +33,7 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
     private final GroupExpenseRepository groupExpenseRepository;
     private final GroupExpenseSplitRepository groupExpenseSplitRepository;
     private final UserRepository userRepository;
+    private final EntityManager entityManager;
 
     private User getLoggedInUser() {
 
@@ -146,27 +147,22 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
                     "Only the group creator can delete this group");
         }
 
-        // Find all expenses belonging to this group
+        // Bulk deletes run immediately in foreign-key order.
+        // Clearing the persistence context afterwards stops Hibernate
+        // from flushing the already-loaded children after their rows are gone.
         List<GroupExpense> groupExpenses =
                 groupExpenseRepository.findByGroup(group);
 
-        // Step 1: Delete all expense splits
         for (GroupExpense expense : groupExpenses) {
-
-            List<GroupExpenseSplit> splits =
-                    groupExpenseSplitRepository
-                            .findByGroupExpense(expense);
-
-            groupExpenseSplitRepository.deleteAll(splits);
+            groupExpenseSplitRepository.deleteByGroupExpense(expense);
         }
 
-        // Step 2: Delete all group expenses
-        groupExpenseRepository.deleteAll(groupExpenses);
-
-        // Step 3: Delete all group memberships
+        groupExpenseRepository.deleteByGroup(group);
         groupMemberRepository.deleteByGroup(group);
 
-        // Step 4: Delete the group itself
-        expenseGroupRepository.delete(group);
+        entityManager.flush();
+        entityManager.clear();
+
+        expenseGroupRepository.deleteById(id);
     }
 }

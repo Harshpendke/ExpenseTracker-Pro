@@ -7,6 +7,7 @@ import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
+import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupExpenseService;
@@ -14,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -22,6 +24,7 @@ import java.util.List;
 public class GroupExpenseServiceImpl implements GroupExpenseService {
 
     private final GroupExpenseRepository groupExpenseRepository;
+    private final GroupExpenseSplitRepository groupExpenseSplitRepository;
     private final ExpenseGroupRepository expenseGroupRepository;
     private final GroupMemberRepository groupMemberRepository;
     private final UserRepository userRepository;
@@ -142,6 +145,7 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
     }
 
     @Override
+    @Transactional
     public void deleteGroupExpense(
             Long groupId,
             Long expenseId) {
@@ -162,6 +166,7 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
                                 new ResourceNotFoundException(
                                         "Group expense not found"));
 
+        groupExpenseSplitRepository.deleteByGroupExpense(expense);
         groupExpenseRepository.delete(expense);
     }
 }

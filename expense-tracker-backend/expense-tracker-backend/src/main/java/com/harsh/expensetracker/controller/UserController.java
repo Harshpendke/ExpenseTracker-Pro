@@ -5,6 +5,7 @@ import com.harsh.expensetracker.dto.LoginResponse;
 import com.harsh.expensetracker.dto.UserRegistrationRequest;
 import com.harsh.expensetracker.dto.UserResponse;
 import com.harsh.expensetracker.service.UserService;
+import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -22,7 +23,7 @@ public class UserController {
 
     @PostMapping("/register")
     public ResponseEntity<UserResponse> registerUser(
-            @RequestBody UserRegistrationRequest request) {
+            @Valid @RequestBody UserRegistrationRequest request) {
 
         UserResponse response = userService.registerUser(request);
 
@@ -31,7 +32,7 @@ public class UserController {
 
     @PostMapping("/login")
     public ResponseEntity<LoginResponse> loginUser(
-            @RequestBody LoginRequest request) {
+            @Valid @RequestBody LoginRequest request) {
 
         LoginResponse response = userService.loginUser(request);
 

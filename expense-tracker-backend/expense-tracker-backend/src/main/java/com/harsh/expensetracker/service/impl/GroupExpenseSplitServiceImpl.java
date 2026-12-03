@@ -5,6 +5,7 @@ import com.harsh.expensetracker.entity.GroupExpense;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
+import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
@@ -175,7 +176,7 @@ public class GroupExpenseSplitServiceImpl
                                                 splitUser.getId()));
 
         if (alreadyExists) {
-            throw new RuntimeException(
+            throw new UserAlreadyExistsException(
                     "User already has a split for this expense");
         }
 

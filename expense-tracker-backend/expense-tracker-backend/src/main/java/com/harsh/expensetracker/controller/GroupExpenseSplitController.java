@@ -34,13 +34,23 @@ public class GroupExpenseSplitController {
             @PathVariable Long expenseId,
             @RequestBody Map<String, Object> request) {
 
-        Long userId = Long.valueOf(
-                request.get("userId").toString()
-        );
+        if (request == null
+                || request.get("userId") == null
+                || request.get("shareAmount") == null) {
+            throw new IllegalArgumentException(
+                    "userId and shareAmount are required");
+        }
 
-        BigDecimal shareAmount = new BigDecimal(
-                request.get("shareAmount").toString()
-        );
+        Long userId;
+        BigDecimal shareAmount;
+
+        try {
+            userId = Long.valueOf(request.get("userId").toString());
+            shareAmount = new BigDecimal(request.get("shareAmount").toString());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException(
+                    "userId and shareAmount must be valid numbers");
+        }
 
         GroupExpenseSplit split =
                 splitService.addSplit(

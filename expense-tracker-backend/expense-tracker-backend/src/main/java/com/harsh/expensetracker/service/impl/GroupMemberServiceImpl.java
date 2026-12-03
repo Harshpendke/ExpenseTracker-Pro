@@ -4,6 +4,7 @@ import com.harsh.expensetracker.dto.GroupMemberResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupMember;
 import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.AccessDeniedException;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
@@ -202,7 +203,7 @@ public class GroupMemberServiceImpl implements GroupMemberService {
          */
         if (!isCreator && !isRemovingSelf) {
 
-            throw new RuntimeException(
+            throw new AccessDeniedException(
                     "Only the group creator can remove other members");
         }
 
@@ -212,7 +213,7 @@ public class GroupMemberServiceImpl implements GroupMemberService {
          */
         if (isCreator && isRemovingSelf) {
 
-            throw new RuntimeException(
+            throw new AccessDeniedException(
                     "Group creator cannot leave the group");
         }
 
