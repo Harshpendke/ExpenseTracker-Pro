@@ -15,4 +15,5 @@ public interface GroupExpenseSplitRepository
     List<GroupExpenseSplit> findByGroupExpense(GroupExpense groupExpense);
 
     List<GroupExpenseSplit> findByUser(User user);
+    void deleteByGroupExpense(GroupExpense groupExpense);
 }

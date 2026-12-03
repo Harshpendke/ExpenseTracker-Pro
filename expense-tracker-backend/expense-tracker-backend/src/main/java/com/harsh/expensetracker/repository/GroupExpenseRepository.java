@@ -11,4 +11,5 @@ import java.util.List;
 public interface GroupExpenseRepository extends JpaRepository<GroupExpense, Long> {
 
     List<GroupExpense> findByGroup(ExpenseGroup group);
+    void deleteByGroup(ExpenseGroup group);
 }

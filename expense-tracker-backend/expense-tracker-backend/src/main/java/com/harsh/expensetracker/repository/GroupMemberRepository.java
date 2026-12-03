@@ -25,4 +25,5 @@ public interface GroupMemberRepository extends JpaRepository<GroupMember, Long> 
             ExpenseGroup group,
             User user
     );
+    void deleteByGroup(ExpenseGroup group);
 }

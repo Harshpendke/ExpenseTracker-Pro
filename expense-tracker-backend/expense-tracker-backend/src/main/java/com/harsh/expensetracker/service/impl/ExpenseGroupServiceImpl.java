@@ -2,17 +2,24 @@ package com.harsh.expensetracker.service.impl;
 
 import com.harsh.expensetracker.dto.GroupResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
+import com.harsh.expensetracker.entity.GroupExpense;
+import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.GroupMember;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import com.harsh.expensetracker.repository.GroupExpenseRepository;
+import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.ExpenseGroupService;
+import com.harsh.expensetracker.exception.AccessDeniedException;
 import lombok.RequiredArgsConstructor;
+
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +30,8 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
 
     private final ExpenseGroupRepository expenseGroupRepository;
     private final GroupMemberRepository groupMemberRepository;
+    private final GroupExpenseRepository groupExpenseRepository;
+    private final GroupExpenseSplitRepository groupExpenseSplitRepository;
     private final UserRepository userRepository;
 
     private User getLoggedInUser() {
@@ -53,23 +62,19 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
 
         User user = getLoggedInUser();
 
-        // Groups created by the logged-in user
         List<ExpenseGroup> createdGroups =
                 expenseGroupRepository.findByCreatedBy(user);
 
-        // Groups where the logged-in user is a member
         List<GroupMember> memberships =
                 groupMemberRepository.findByUser(user);
 
         List<ExpenseGroup> allGroups =
                 new ArrayList<>(createdGroups);
 
-        // Add member groups
         for (GroupMember membership : memberships) {
 
             ExpenseGroup group = membership.getGroup();
 
-            // Avoid duplicate groups
             if (allGroups.stream()
                     .noneMatch(existingGroup ->
                             existingGroup.getId()
@@ -94,17 +99,14 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
                         new ResourceNotFoundException(
                                 "Expense group not found"));
 
-        // User is the creator
         boolean isCreator =
                 group.getCreatedBy().getId()
                         .equals(user.getId());
 
-        // User is a member
         boolean isMember =
                 groupMemberRepository
                         .existsByGroupAndUser(group, user);
 
-        // User must be either creator or member
         if (!isCreator && !isMember) {
 
             throw new ResourceNotFoundException(
@@ -128,18 +130,43 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
     }
 
     @Override
+    @Transactional
     public void deleteGroup(Long id) {
 
         User user = getLoggedInUser();
 
+        // Find group and verify creator permission
         ExpenseGroup group = expenseGroupRepository.findById(id)
-                .filter(existingGroup ->
-                        existingGroup.getCreatedBy().getId()
-                                .equals(user.getId()))
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Expense group not found"));
 
+        if (!group.getCreatedBy().getId().equals(user.getId())) {
+            throw new AccessDeniedException(
+                    "Only the group creator can delete this group");
+        }
+
+        // Find all expenses belonging to this group
+        List<GroupExpense> groupExpenses =
+                groupExpenseRepository.findByGroup(group);
+
+        // Step 1: Delete all expense splits
+        for (GroupExpense expense : groupExpenses) {
+
+            List<GroupExpenseSplit> splits =
+                    groupExpenseSplitRepository
+                            .findByGroupExpense(expense);
+
+            groupExpenseSplitRepository.deleteAll(splits);
+        }
+
+        // Step 2: Delete all group expenses
+        groupExpenseRepository.deleteAll(groupExpenses);
+
+        // Step 3: Delete all group memberships
+        groupMemberRepository.deleteByGroup(group);
+
+        // Step 4: Delete the group itself
         expenseGroupRepository.delete(group);
     }
 }
