@@ -4,6 +4,7 @@ import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
 import LoadingState from "../components/common/LoadingState";
 import Modal from "../components/common/Modal";
+import { useNotifications } from "../context/NotificationContext";
 import {
   createExpense,
   deleteExpense,
@@ -21,6 +22,7 @@ const emptyForm = {
 };
 
 function Expenses() {
+  const { refreshNotifications } = useNotifications();
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -107,6 +109,7 @@ function Expenses() {
       }
       setModalOpen(false);
       await load();
+      await refreshNotifications();
     } catch (err) {
       setFormError(getErrorMessage(err, "Unable to save expense"));
     } finally {
@@ -120,6 +123,7 @@ function Expenses() {
       await deleteExpense(pendingDelete.id);
       setPendingDelete(null);
       await load();
+      await refreshNotifications();
     } catch (err) {
       setError(getErrorMessage(err, "Unable to delete expense"));
       setPendingDelete(null);

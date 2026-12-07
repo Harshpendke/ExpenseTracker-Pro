@@ -9,10 +9,12 @@ import com.harsh.expensetracker.repository.BudgetRepository;
 import com.harsh.expensetracker.repository.ExpenseRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.BudgetService;
+import com.harsh.expensetracker.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -25,6 +27,7 @@ public class BudgetServiceImpl implements BudgetService {
     private final BudgetRepository budgetRepository;
     private final ExpenseRepository expenseRepository;
     private final UserRepository userRepository;
+    private final NotificationService notificationService;
 
     private User getLoggedInUser() {
 
@@ -67,6 +70,7 @@ public class BudgetServiceImpl implements BudgetService {
     }
 
     @Override
+    @Transactional
     public BudgetResponse createBudget(Budget budget) {
 
         User user = getLoggedInUser();
@@ -76,10 +80,13 @@ public class BudgetServiceImpl implements BudgetService {
         Budget savedBudget =
                 budgetRepository.save(budget);
 
+        notificationService.evaluateBudget(savedBudget);
+
         return toResponse(savedBudget);
     }
 
     @Override
+    @Transactional
     public BudgetResponse updateBudget(
             Long id,
             Budget budget) {
@@ -91,6 +98,8 @@ public class BudgetServiceImpl implements BudgetService {
 
         Budget updatedBudget =
                 budgetRepository.save(existing);
+
+        notificationService.evaluateBudget(updatedBudget);
 
         return toResponse(updatedBudget);
     }

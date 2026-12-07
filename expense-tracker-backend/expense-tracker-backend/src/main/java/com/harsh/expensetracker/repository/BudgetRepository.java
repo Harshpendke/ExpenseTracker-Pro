@@ -11,4 +11,6 @@ import java.util.List;
 public interface BudgetRepository extends JpaRepository<Budget, Long> {
 
     List<Budget> findByUser(User user);
+
+    List<Budget> findByUserAndCategory(User user, String category);
 }

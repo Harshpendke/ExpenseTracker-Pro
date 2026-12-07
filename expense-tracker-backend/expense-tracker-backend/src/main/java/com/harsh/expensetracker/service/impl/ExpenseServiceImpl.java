@@ -6,11 +6,13 @@ import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.repository.ExpenseRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.ExpenseService;
+import com.harsh.expensetracker.service.NotificationService;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -20,6 +22,7 @@ public class ExpenseServiceImpl implements ExpenseService {
 
     private final ExpenseRepository expenseRepository;
     private final UserRepository userRepository;
+    private final NotificationService notificationService;
 
     private User getLoggedInUser() {
 
@@ -75,6 +78,7 @@ public class ExpenseServiceImpl implements ExpenseService {
     }
 
     @Override
+    @Transactional
     public ExpenseResponse createExpense(Expense expense) {
 
         User user = getLoggedInUser();
@@ -84,15 +88,23 @@ public class ExpenseServiceImpl implements ExpenseService {
         Expense savedExpense =
                 expenseRepository.save(expense);
 
+        notificationService.evaluateUserBudgetsForCategory(
+                user,
+                savedExpense.getCategory()
+        );
+
         return toResponse(savedExpense);
     }
 
     @Override
+    @Transactional
     public ExpenseResponse updateExpense(
             Long id,
             Expense expense) {
 
         Expense existing = getExpenseByIdEntity(id);
+        User user = existing.getUser();
+        String previousCategory = existing.getCategory();
 
         existing.setTitle(expense.getTitle());
         existing.setAmount(expense.getAmount());
@@ -103,15 +115,32 @@ public class ExpenseServiceImpl implements ExpenseService {
         Expense updatedExpense =
                 expenseRepository.save(existing);
 
+        notificationService.evaluateUserBudgetsForCategory(
+                user,
+                updatedExpense.getCategory()
+        );
+        if (previousCategory != null
+                && !previousCategory.equals(updatedExpense.getCategory())) {
+            notificationService.evaluateUserBudgetsForCategory(
+                    user,
+                    previousCategory
+            );
+        }
+
         return toResponse(updatedExpense);
     }
 
     @Override
+    @Transactional
     public void deleteExpense(Long id) {
 
         Expense existing = getExpenseByIdEntity(id);
+        User user = existing.getUser();
+        String category = existing.getCategory();
 
         expenseRepository.delete(existing);
+
+        notificationService.evaluateUserBudgetsForCategory(user, category);
     }
 
     private Expense getExpenseByIdEntity(Long id) {

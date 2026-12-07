@@ -1,0 +1,203 @@
+package com.harsh.expensetracker.service.impl;
+
+import com.harsh.expensetracker.dto.NotificationResponse;
+import com.harsh.expensetracker.dto.UnreadCountResponse;
+import com.harsh.expensetracker.entity.Budget;
+import com.harsh.expensetracker.entity.Notification;
+import com.harsh.expensetracker.entity.NotificationType;
+import com.harsh.expensetracker.entity.Role;
+import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.AccessDeniedException;
+import com.harsh.expensetracker.repository.BudgetRepository;
+import com.harsh.expensetracker.repository.ExpenseRepository;
+import com.harsh.expensetracker.repository.NotificationRepository;
+import com.harsh.expensetracker.repository.UserRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import java.math.BigDecimal;
+import java.time.YearMonth;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class NotificationServiceImplTest {
+
+    @Mock
+    private NotificationRepository notificationRepository;
+
+    @Mock
+    private BudgetRepository budgetRepository;
+
+    @Mock
+    private ExpenseRepository expenseRepository;
+
+    @Mock
+    private UserRepository userRepository;
+
+    @InjectMocks
+    private NotificationServiceImpl notificationService;
+
+    private User alice;
+    private User bob;
+    private Budget foodBudget;
+
+    @BeforeEach
+    void setUp() {
+        alice = User.builder()
+                .id(1L)
+                .fullName("Alice")
+                .email("alice@example.com")
+                .password("hashed")
+                .role(Role.USER)
+                .build();
+
+        bob = User.builder()
+                .id(2L)
+                .fullName("Bob")
+                .email("bob@example.com")
+                .password("hashed")
+                .role(Role.USER)
+                .build();
+
+        foodBudget = Budget.builder()
+                .id(10L)
+                .user(alice)
+                .category("Food")
+                .amount(new BigDecimal("5000.00"))
+                .build();
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+    }
+
+    private void authenticate(User user) {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(user.getEmail(), null, List.of())
+        );
+    }
+
+    @Test
+    void generatesWarningNotificationAt80Percent() {
+        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+                .thenReturn(List.of(foodBudget));
+        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+                .thenReturn(new BigDecimal("4000.00"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.WARNING, YearMonth.now().toString()))
+                .thenReturn(false);
+
+        notificationService.evaluateUserBudgetsForCategory(alice, "Food");
+
+        ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository).save(captor.capture());
+
+        Notification saved = captor.getValue();
+        assertEquals(NotificationType.WARNING, saved.getType());
+        assertEquals(10L, saved.getBudgetId());
+        assertEquals("Food", saved.getCategory());
+        assertFalse(saved.isRead());
+        assertTrue(saved.getTitle().contains("Warning"));
+    }
+
+    @Test
+    void generatesExceededNotificationAt100Percent() {
+        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+                .thenReturn(List.of(foodBudget));
+        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+                .thenReturn(new BigDecimal("5000.00"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.EXCEEDED, YearMonth.now().toString()))
+                .thenReturn(false);
+
+        notificationService.evaluateUserBudgetsForCategory(alice, "Food");
+
+        ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository).save(captor.capture());
+
+        Notification saved = captor.getValue();
+        assertEquals(NotificationType.EXCEEDED, saved.getType());
+        assertEquals(10L, saved.getBudgetId());
+        assertTrue(saved.getTitle().contains("Exceeded"));
+    }
+
+    @Test
+    void preventsDuplicateNotificationForSameBudgetThresholdAndPeriod() {
+        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+                .thenReturn(List.of(foodBudget));
+        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+                .thenReturn(new BigDecimal("4200.00"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.WARNING, YearMonth.now().toString()))
+                .thenReturn(true);
+
+        notificationService.evaluateUserBudgetsForCategory(alice, "Food");
+
+        verify(notificationRepository, never()).save(any());
+    }
+
+    @Test
+    void marksOwnNotificationAsReadAndUpdatesUnreadCount() {
+        authenticate(alice);
+        Notification notification = Notification.builder()
+                .id(101L)
+                .user(alice)
+                .budgetId(10L)
+                .category("Food")
+                .title("Budget Warning: Food")
+                .message("80% reached")
+                .type(NotificationType.WARNING)
+                .budgetPeriod(YearMonth.now().toString())
+                .read(false)
+                .build();
+
+        when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(alice));
+        when(notificationRepository.findById(101L)).thenReturn(Optional.of(notification));
+        when(notificationRepository.save(any(Notification.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(notificationRepository.countByUserAndReadFalse(alice)).thenReturn(0L);
+
+        NotificationResponse response = notificationService.markAsRead(101L);
+        UnreadCountResponse unread = notificationService.getUnreadCountForCurrentUser();
+
+        assertTrue(response.isRead());
+        assertNotNull(response.getReadAt());
+        assertEquals(0L, unread.getUnreadCount());
+    }
+
+    @Test
+    void rejectsAccessToAnotherUsersNotification() {
+        authenticate(bob);
+        Notification alicesNotification = Notification.builder()
+                .id(101L)
+                .user(alice)
+                .budgetId(10L)
+                .category("Food")
+                .title("Budget Warning: Food")
+                .message("80% reached")
+                .type(NotificationType.WARNING)
+                .budgetPeriod(YearMonth.now().toString())
+                .read(false)
+                .build();
+
+        when(userRepository.findByEmail("bob@example.com")).thenReturn(Optional.of(bob));
+        when(notificationRepository.findById(101L)).thenReturn(Optional.of(alicesNotification));
+
+        assertThrows(AccessDeniedException.class, () -> notificationService.markAsRead(101L));
+        verify(notificationRepository, never()).save(any());
+    }
+}

@@ -4,6 +4,7 @@ import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
 import LoadingState from "../components/common/LoadingState";
 import Modal from "../components/common/Modal";
+import { useNotifications } from "../context/NotificationContext";
 import {
   createBudget,
   deleteBudget,
@@ -20,6 +21,7 @@ function statusClass(status) {
 }
 
 function Budgets() {
+  const { refreshNotifications } = useNotifications();
   const [budgets, setBudgets] = useState([]);
   const [summaries, setSummaries] = useState({});
   const [loading, setLoading] = useState(true);
@@ -93,6 +95,7 @@ function Budgets() {
       }
       setModalOpen(false);
       await load();
+      await refreshNotifications();
     } catch (err) {
       setFormError(getErrorMessage(err, "Unable to save budget"));
     } finally {
