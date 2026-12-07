@@ -7,23 +7,28 @@ import ErrorState from "../components/common/ErrorState";
 import LoadingState from "../components/common/LoadingState";
 import Modal from "../components/common/Modal";
 import {
-  addExpenseSplit,
   addGroupMember,
+  confirmSplitPayment,
   createGroupExpense,
-  deleteExpenseSplit,
   deleteGroupExpense,
   getExpenseSplits,
   getGroupById,
   getGroupExpenses,
   getGroupMembers,
+  getGroupPayments,
   getGroupSettlements,
+  markSplitPaidCash,
+  rejectSplitPayment,
   removeGroupMember,
+  requestSplitPayment,
+  saveExpenseDistribution,
 } from "../services/groupService";
 import {
   formatCurrency,
   formatDate,
   formatDateTime,
   getErrorMessage,
+  splitPersonId,
   splitPersonName,
 } from "../utils/format";
 
@@ -70,12 +75,16 @@ function GroupDetail() {
   const [savingExpense, setSavingExpense] = useState(false);
   const [pendingExpense, setPendingExpense] = useState(null);
 
-  const [splitExpense, setSplitExpense] = useState(null);
-  const [splitUserId, setSplitUserId] = useState("");
-  const [shareAmount, setShareAmount] = useState("");
-  const [splitError, setSplitError] = useState("");
-  const [savingSplit, setSavingSplit] = useState(false);
-  const [pendingSplit, setPendingSplit] = useState(null);
+  const [payments, setPayments] = useState([]);
+  const [distributionExpense, setDistributionExpense] = useState(null);
+  const [distributionRows, setDistributionRows] = useState([]);
+  const [distributionError, setDistributionError] = useState("");
+  const [savingDistribution, setSavingDistribution] = useState(false);
+  const [newParticipantId, setNewParticipantId] = useState("");
+  const [pendingCash, setPendingCash] = useState(null);
+  const [pendingPay, setPendingPay] = useState(null);
+  const [pendingDecision, setPendingDecision] = useState(null);
+  const [removeChoice, setRemoveChoice] = useState(null);
 
   const [working, setWorking] = useState(false);
 
@@ -106,12 +115,13 @@ function GroupDetail() {
     setError("");
 
     try {
-      const [groupRes, memberRes, expenseRes, settlementRes] =
+      const [groupRes, memberRes, expenseRes, settlementRes, paymentRes] =
         await Promise.all([
           getGroupById(groupId),
           getGroupMembers(groupId),
           getGroupExpenses(groupId),
           getGroupSettlements(groupId),
+          getGroupPayments(groupId),
         ]);
 
       const groupData = groupRes.data;
@@ -121,6 +131,7 @@ function GroupDetail() {
       setMembers(memberRes.data || []);
       setExpenses(expenseList);
       setSettlements(settlementRes.data || []);
+      setPayments(paymentRes.data || []);
 
       const splitEntries = await Promise.all(
         expenseList.map(async (expense) => {
@@ -228,43 +239,171 @@ function GroupDetail() {
     }
   };
 
-  const handleAddSplit = async (event) => {
+  const openDistribution = (expense, omitSplitId) => {
+    const splits = (splitsByExpense[expense.id] || []).filter(
+      (split) => split.id !== omitSplitId
+    );
+
+    setDistributionExpense(expense);
+    setDistributionError("");
+    setNewParticipantId("");
+    setDistributionRows(
+      splits.map((split) => ({
+        key: String(split.id),
+        userId: splitPersonId(split),
+        shareAmount:
+          split.shareAmount === null || split.shareAmount === undefined
+            ? ""
+            : String(split.shareAmount),
+        paymentStatus: split.paymentStatus || "UNPAID",
+        name: splitPersonName(split),
+      }))
+    );
+  };
+
+  const distributionCents = distributionRows.reduce((sum, row) => {
+    const amount = Number(row.shareAmount);
+    if (!Number.isFinite(amount)) {
+      return sum;
+    }
+    return sum + Math.round(amount * 100);
+  }, 0);
+
+  const handleAddDistributionRow = () => {
+    if (!newParticipantId) {
+      return;
+    }
+
+    if (
+      distributionRows.some(
+        (row) => Number(row.userId) === Number(newParticipantId)
+      )
+    ) {
+      setDistributionError("That person is already in the distribution");
+      return;
+    }
+
+    const person = peopleOptions.find(
+      (option) => Number(option.id) === Number(newParticipantId)
+    );
+
+    setDistributionError("");
+    setDistributionRows((rows) => [
+      ...rows,
+      {
+        key: `new-${newParticipantId}`,
+        userId: Number(newParticipantId),
+        shareAmount: "",
+        paymentStatus: "UNPAID",
+        name: person?.name || `User #${newParticipantId}`,
+      },
+    ]);
+    setNewParticipantId("");
+  };
+
+  const handleSaveDistribution = async (event) => {
     event.preventDefault();
-    setSavingSplit(true);
-    setSplitError("");
+    setSavingDistribution(true);
+    setDistributionError("");
+
+    const expected = Math.round(Number(distributionExpense.amount) * 100);
+    const hasBlankShare = distributionRows.some(
+      (row) => String(row.shareAmount).trim() === ""
+    );
+    const hasTooManyDecimals = distributionRows.some((row) => {
+      const text = String(row.shareAmount).trim();
+      const decimals = text.includes(".") ? text.split(".")[1].length : 0;
+      return decimals > 2;
+    });
+
+    if (hasBlankShare || hasTooManyDecimals) {
+      setDistributionError(
+        "Enter each share with at most two decimal places"
+      );
+      setSavingDistribution(false);
+      return;
+    }
+
+    if (distributionCents !== expected) {
+      setDistributionError(
+        "Shares must total the original expense before saving"
+      );
+      setSavingDistribution(false);
+      return;
+    }
 
     try {
-      await addExpenseSplit(groupId, splitExpense.id, {
-        userId: Number(splitUserId),
-        shareAmount: Number(shareAmount),
+      await saveExpenseDistribution(groupId, distributionExpense.id, {
+        shares: distributionRows.map((row) => ({
+          userId: Number(row.userId),
+          shareAmount: Number(row.shareAmount).toFixed(2),
+        })),
       });
-
-      setSplitExpense(null);
-      setSplitUserId("");
-      setShareAmount("");
+      setDistributionExpense(null);
+      setDistributionRows([]);
       await load();
     } catch (err) {
-      setSplitError(getErrorMessage(err, "Unable to add split"));
+      setDistributionError(
+        getErrorMessage(err, "Unable to save the distribution")
+      );
     } finally {
-      setSavingSplit(false);
+      setSavingDistribution(false);
     }
   };
 
-  const handleDeleteSplit = async () => {
+  const handleMarkCashPaid = async () => {
     setWorking(true);
 
     try {
-      await deleteExpenseSplit(
+      await markSplitPaidCash(
         groupId,
-        pendingSplit.expenseId,
-        pendingSplit.splitId
+        pendingCash.expenseId,
+        pendingCash.splitId
       );
-
-      setPendingSplit(null);
+      setPendingCash(null);
+      setRemoveChoice(null);
       await load();
     } catch (err) {
-      setError(getErrorMessage(err, "Unable to delete split"));
-      setPendingSplit(null);
+      setError(getErrorMessage(err, "Unable to mark this share as paid"));
+      setPendingCash(null);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleRequestPayment = async () => {
+    setWorking(true);
+
+    try {
+      await requestSplitPayment(
+        groupId,
+        pendingPay.expenseId,
+        pendingPay.splitId
+      );
+      setPendingPay(null);
+      await load();
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to create the payment request"));
+      setPendingPay(null);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handlePaymentDecision = async () => {
+    setWorking(true);
+
+    try {
+      if (pendingDecision.action === "confirm") {
+        await confirmSplitPayment(groupId, pendingDecision.payment.id);
+      } else {
+        await rejectSplitPayment(groupId, pendingDecision.payment.id);
+      }
+      setPendingDecision(null);
+      await load();
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to update the payment request"));
+      setPendingDecision(null);
     } finally {
       setWorking(false);
     }
@@ -481,20 +620,15 @@ function GroupDetail() {
 
                     <td>
                       <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            setSplitExpense(expense);
-                            setSplitError("");
-                            setSplitUserId(
-                              peopleOptions[0]?.id?.toString() || ""
-                            );
-                            setShareAmount("");
-                          }}
-                        >
-                          Split
-                        </button>
+                        {isCreator && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => openDistribution(expense)}
+                          >
+                            Edit split
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -504,6 +638,213 @@ function GroupDetail() {
                           Delete
                         </button>
                       </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <h3 className="section-title">Your outstanding payments</h3>
+        {expenses.every((expense) => {
+          const splits = splitsByExpense[expense.id] || [];
+          return !splits.some(
+            (split) =>
+              Number(splitPersonId(split)) === Number(user?.id) &&
+              (split.paymentStatus || "UNPAID") !== "PAID" &&
+              Number(expense.paidById) !== Number(user?.id)
+          );
+        }) ? (
+          <p className="muted">You have no unpaid shares in this group.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Expense</th>
+                  <th>Payable to</th>
+                  <th>Amount</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {expenses.flatMap((expense) =>
+                  (splitsByExpense[expense.id] || [])
+                    .filter(
+                      (split) =>
+                        Number(splitPersonId(split)) === Number(user?.id) &&
+                        (split.paymentStatus || "UNPAID") !== "PAID" &&
+                        Number(expense.paidById) !== Number(user?.id)
+                    )
+                    .map((split) => {
+                      const pending = payments.find(
+                        (payment) =>
+                          payment.splitId === split.id &&
+                          payment.status === "PENDING"
+                      );
+                      return (
+                        <tr key={split.id}>
+                          <td>{expense.title}</td>
+                          <td>
+                            {expense.paidByName ||
+                              `User #${expense.paidById}`}
+                          </td>
+                          <td>{formatCurrency(split.shareAmount)}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                pending ? "badge-warn" : "badge-danger"
+                              }`}
+                            >
+                              {pending ? "PENDING" : "UNPAID"}
+                            </span>
+                          </td>
+                          <td>
+                            {!pending && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() =>
+                                  setPendingPay({
+                                    expenseId: expense.id,
+                                    splitId: split.id,
+                                    title: expense.title,
+                                    amount: split.shareAmount,
+                                  })
+                                }
+                              >
+                                Pay
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <h3 className="section-title">Payment requests</h3>
+        {payments.filter(
+          (payment) =>
+            payment.status === "PENDING" &&
+            Number(payment.receiverId) === Number(user?.id)
+        ).length === 0 ? (
+          <p className="muted">No pending requests for you.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Paid by</th>
+                  <th>Expense</th>
+                  <th>Amount</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {payments
+                  .filter(
+                    (payment) =>
+                      payment.status === "PENDING" &&
+                      Number(payment.receiverId) === Number(user?.id)
+                  )
+                  .map((payment) => (
+                    <tr key={payment.id}>
+                      <td>{payment.payerName}</td>
+                      <td>{payment.expenseTitle || `Expense #${payment.expenseId}`}</td>
+                      <td>{formatCurrency(payment.amount)}</td>
+                      <td>
+                        <span className="badge badge-warn">PENDING</span>
+                      </td>
+                      <td>
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() =>
+                              setPendingDecision({
+                                payment,
+                                action: "confirm",
+                              })
+                            }
+                          >
+                            Confirm received
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() =>
+                              setPendingDecision({
+                                payment,
+                                action: "reject",
+                              })
+                            }
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <h3 className="section-title">Payment history</h3>
+        {payments.length === 0 ? (
+          <p className="muted">No payments recorded yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Expense</th>
+                  <th>Payer</th>
+                  <th>Receiver</th>
+                  <th>Amount</th>
+                  <th>Method</th>
+                  <th>Status</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payments.map((payment) => (
+                  <tr key={payment.id}>
+                    <td>
+                      {payment.expenseTitle || `Expense #${payment.expenseId}`}
+                    </td>
+                    <td>{payment.payerName}</td>
+                    <td>{payment.receiverName}</td>
+                    <td>{formatCurrency(payment.amount)}</td>
+                    <td>{payment.method}</td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          payment.status === "CONFIRMED"
+                            ? "badge-ok"
+                            : payment.status === "REJECTED"
+                              ? "badge-danger"
+                              : "badge-warn"
+                        }`}
+                      >
+                        {payment.status}
+                      </span>
+                    </td>
+                    <td>
+                      {formatDateTime(payment.paidAt || payment.createdAt)}
                     </td>
                   </tr>
                 ))}
@@ -543,36 +884,99 @@ function GroupDetail() {
                         <tr>
                           <th>Person</th>
                           <th>Amount</th>
+                          <th>Status</th>
                           <th></th>
                         </tr>
                       </thead>
 
                       <tbody>
-                        {splits.map((split) => (
-                          <tr key={split.id}>
-                            <td>{splitPersonName(split)}</td>
+                        {splits.map((split) => {
+                          const paid =
+                            (split.paymentStatus || "UNPAID") === "PAID";
+                          const ownsShare =
+                            Number(splitPersonId(split)) === Number(user?.id);
+                          const owesSomeoneElse =
+                            Number(expense.paidById) !== Number(user?.id);
+                          const pending = payments.find(
+                            (payment) =>
+                              payment.splitId === split.id &&
+                              payment.status === "PENDING"
+                          );
 
-                            <td>
-                              {formatCurrency(split.shareAmount)}
-                            </td>
-
-                            <td>
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                onClick={() =>
-                                  setPendingSplit({
-                                    expenseId: expense.id,
-                                    splitId: split.id,
-                                    name: splitPersonName(split),
-                                  })
-                                }
-                              >
-                                Remove
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                          return (
+                            <tr key={split.id}>
+                              <td>{splitPersonName(split)}</td>
+                              <td>{formatCurrency(split.shareAmount)}</td>
+                              <td>
+                                <span
+                                  className={`badge ${
+                                    paid
+                                      ? "badge-ok"
+                                      : pending
+                                        ? "badge-warn"
+                                        : "badge-neutral"
+                                  }`}
+                                >
+                                  {paid ? "PAID" : pending ? "PENDING" : "UNPAID"}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="row-actions">
+                                  {isCreator && !paid && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      onClick={() =>
+                                        setPendingCash({
+                                          expenseId: expense.id,
+                                          splitId: split.id,
+                                          name: splitPersonName(split),
+                                          amount: split.shareAmount,
+                                        })
+                                      }
+                                    >
+                                      Mark Paid
+                                    </button>
+                                  )}
+                                  {isCreator && !paid && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger btn-sm"
+                                      onClick={() =>
+                                        setRemoveChoice({
+                                          expense,
+                                          split,
+                                          name: splitPersonName(split),
+                                        })
+                                      }
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                  {ownsShare &&
+                                    owesSomeoneElse &&
+                                    !paid &&
+                                    !pending && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        onClick={() =>
+                                          setPendingPay({
+                                            expenseId: expense.id,
+                                            splitId: split.id,
+                                            title: expense.title,
+                                            amount: split.shareAmount,
+                                          })
+                                        }
+                                      >
+                                        Pay
+                                      </button>
+                                    )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -706,69 +1110,164 @@ function GroupDetail() {
         </Modal>
       )}
 
-      {splitExpense && (
+      {distributionExpense && (
         <Modal
-          title={`Add split for ${splitExpense.title}`}
-          onClose={() => setSplitExpense(null)}
+          title={`Edit split for ${distributionExpense.title}`}
+          onClose={() => setDistributionExpense(null)}
         >
-          {splitError && (
-            <p className="alert alert-error">{splitError}</p>
+          {distributionError && (
+            <p className="alert alert-error">{distributionError}</p>
           )}
 
-          <form onSubmit={handleAddSplit} className="form-grid">
+          <p className="muted" style={{ marginBottom: 12 }}>
+            Expense total {formatCurrency(distributionExpense.amount)}. Assigned{" "}
+            {formatCurrency(distributionCents / 100)}. Existing shares stay as
+            entered until you change them.
+          </p>
+
+          <form onSubmit={handleSaveDistribution} className="form-grid">
+            {distributionRows.map((row) => (
+              <div className="field" key={row.key}>
+                <label htmlFor={`share-${row.key}`}>
+                  {row.name}
+                  {row.paymentStatus === "PAID" ? " (paid)" : ""}
+                </label>
+                <div className="row-actions">
+                  <input
+                    id={`share-${row.key}`}
+                    className="input"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={row.shareAmount}
+                    disabled={row.paymentStatus === "PAID"}
+                    onChange={(event) =>
+                      setDistributionRows((rows) =>
+                        rows.map((item) =>
+                          item.key === row.key
+                            ? { ...item, shareAmount: event.target.value }
+                            : item
+                        )
+                      )
+                    }
+                    required
+                  />
+                  {row.paymentStatus !== "PAID" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() =>
+                        setDistributionRows((rows) =>
+                          rows.filter((item) => item.key !== row.key)
+                        )
+                      }
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+
             <div className="field">
-              <label htmlFor="splitUser">Person</label>
-
-              <select
-                id="splitUser"
-                className="select"
-                value={splitUserId}
-                onChange={(e) => setSplitUserId(e.target.value)}
-                required
-              >
-                <option value="">Select a person</option>
-
-                {peopleOptions.map((person) => (
-                  <option key={person.id} value={person.id}>
-                    {person.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field">
-              <label htmlFor="shareAmount">Share amount</label>
-
-              <input
-                id="shareAmount"
-                className="input"
-                type="number"
-                min="0"
-                step="0.01"
-                value={shareAmount}
-                onChange={(e) => setShareAmount(e.target.value)}
-                required
-              />
+              <label htmlFor="newParticipant">Add participant</label>
+              <div className="row-actions">
+                <select
+                  id="newParticipant"
+                  className="select"
+                  value={newParticipantId}
+                  onChange={(event) => setNewParticipantId(event.target.value)}
+                >
+                  <option value="">Select a person</option>
+                  {peopleOptions
+                    .filter(
+                      (person) =>
+                        !distributionRows.some(
+                          (row) => Number(row.userId) === Number(person.id)
+                        )
+                    )
+                    .map((person) => (
+                      <option key={person.id} value={person.id}>
+                        {person.name}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleAddDistributionRow}
+                >
+                  Add
+                </button>
+              </div>
             </div>
 
             <div className="form-actions">
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setSplitExpense(null)}
+                onClick={() => setDistributionExpense(null)}
               >
                 Cancel
               </button>
-
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={savingSplit}
+                disabled={savingDistribution}
               >
-                {savingSplit ? "Saving..." : "Add split"}
+                {savingDistribution ? "Saving..." : "Save distribution"}
               </button>
             </div>
           </form>
+        </Modal>
+      )}
+
+      {removeChoice && (
+        <Modal
+          title="Remove participant"
+          onClose={() => setRemoveChoice(null)}
+        >
+          <p className="muted">
+            {removeChoice.name} can be marked paid without changing other
+            shares, or removed so you can adjust the remaining amounts yourself.
+          </p>
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setRemoveChoice(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setPendingCash({
+                  expenseId: removeChoice.expense.id,
+                  splitId: removeChoice.split.id,
+                  name: removeChoice.name,
+                  amount: removeChoice.split.shareAmount,
+                });
+                setRemoveChoice(null);
+              }}
+            >
+              Paid
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                openDistribution(
+                  removeChoice.expense,
+                  removeChoice.split.id
+                );
+                setRemoveChoice(null);
+              }}
+            >
+              Remove
+            </button>
+          </div>
         </Modal>
       )}
 
@@ -802,13 +1301,41 @@ function GroupDetail() {
         />
       )}
 
-      {pendingSplit && (
+      {pendingCash && (
         <ConfirmDialog
-          title="Remove split"
-          message={`Remove the split for ${pendingSplit.name}?`}
+          title="Mark paid"
+          message={`Record ${formatCurrency(pendingCash.amount)} from ${pendingCash.name} as cash received? Other shares stay unchanged.`}
           loading={working}
-          onCancel={() => setPendingSplit(null)}
-          onConfirm={handleDeleteSplit}
+          onCancel={() => setPendingCash(null)}
+          onConfirm={handleMarkCashPaid}
+        />
+      )}
+
+      {pendingPay && (
+        <ConfirmDialog
+          title="Request payment"
+          message={`Send a payment request for ${pendingPay.title} (${formatCurrency(pendingPay.amount)})? This stays unpaid until the receiver confirms.`}
+          loading={working}
+          onCancel={() => setPendingPay(null)}
+          onConfirm={handleRequestPayment}
+        />
+      )}
+
+      {pendingDecision && (
+        <ConfirmDialog
+          title={
+            pendingDecision.action === "confirm"
+              ? "Confirm received"
+              : "Reject payment"
+          }
+          message={
+            pendingDecision.action === "confirm"
+              ? `Confirm ${formatCurrency(pendingDecision.payment.amount)} from ${pendingDecision.payment.payerName}? Their share will be marked paid.`
+              : `Reject the request from ${pendingDecision.payment.payerName}? Their share stays unpaid.`
+          }
+          loading={working}
+          onCancel={() => setPendingDecision(null)}
+          onConfirm={handlePaymentDecision}
         />
       )}
     </div>

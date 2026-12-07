@@ -9,6 +9,7 @@ import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupExpenseService;
 import lombok.RequiredArgsConstructor;
@@ -27,6 +28,7 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
     private final GroupExpenseSplitRepository groupExpenseSplitRepository;
     private final ExpenseGroupRepository expenseGroupRepository;
     private final GroupMemberRepository groupMemberRepository;
+    private final SplitPaymentRepository splitPaymentRepository;
     private final UserRepository userRepository;
 
     private User getLoggedInUser() {
@@ -166,6 +168,8 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
                                 new ResourceNotFoundException(
                                         "Group expense not found"));
 
+        splitPaymentRepository.detachSplitsForExpense(expense.getId());
+        splitPaymentRepository.detachExpense(expense.getId());
         groupExpenseSplitRepository.deleteByGroupExpense(expense);
         groupExpenseRepository.delete(expense);
     }

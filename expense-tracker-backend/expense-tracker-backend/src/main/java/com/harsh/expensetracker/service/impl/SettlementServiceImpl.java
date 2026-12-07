@@ -4,6 +4,7 @@ import com.harsh.expensetracker.dto.SettlementResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
@@ -90,29 +91,39 @@ public class SettlementServiceImpl implements SettlementService {
 
             users.put(paidBy.getId(), paidBy);
 
-            balances.put(
-                    paidBy.getId(),
-                    balances.getOrDefault(
-                            paidBy.getId(),
-                            BigDecimal.ZERO
-                    ).add(expense.getAmount())
-            );
-
             List<GroupExpenseSplit> splits =
                     splitRepository.findByGroupExpense(expense);
 
             for (GroupExpenseSplit split : splits) {
 
+                if (split.getPaymentStatus() == SplitPaymentStatus.PAID) {
+                    continue;
+                }
+
                 User user = split.getUser();
 
+                if (user.getId().equals(paidBy.getId())) {
+                    continue;
+                }
+
                 users.put(user.getId(), user);
+
+                BigDecimal share = split.getShareAmount();
+
+                balances.put(
+                        paidBy.getId(),
+                        balances.getOrDefault(
+                                paidBy.getId(),
+                                BigDecimal.ZERO
+                        ).add(share)
+                );
 
                 balances.put(
                         user.getId(),
                         balances.getOrDefault(
                                 user.getId(),
                                 BigDecimal.ZERO
-                        ).subtract(split.getShareAmount())
+                        ).subtract(share)
                 );
             }
         }

@@ -1,27 +1,34 @@
 package com.harsh.expensetracker.service.impl;
 
+import com.harsh.expensetracker.dto.DistributionShareRequest;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
+import com.harsh.expensetracker.entity.PaymentStatus;
+import com.harsh.expensetracker.entity.SplitPayment;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.AccessDeniedException;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
-import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupExpenseSplitService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -33,6 +40,7 @@ public class GroupExpenseSplitServiceImpl
     private final ExpenseGroupRepository groupRepository;
     private final GroupMemberRepository memberRepository;
     private final UserRepository userRepository;
+    private final SplitPaymentRepository paymentRepository;
 
     private User getLoggedInUser() {
 
@@ -87,6 +95,95 @@ public class GroupExpenseSplitServiceImpl
         }
     }
 
+    private void verifyCreator(ExpenseGroup group, User user) {
+
+        if (!group.getCreatedBy().getId().equals(user.getId())) {
+            throw new AccessDeniedException(
+                    "Only the group creator can modify this distribution");
+        }
+    }
+
+    private void ensureParticipant(ExpenseGroup group, User participant) {
+
+        boolean isCreator =
+                group.getCreatedBy()
+                        .getId()
+                        .equals(participant.getId());
+
+        boolean isMember =
+                memberRepository
+                        .existsByGroupAndUser(group, participant);
+
+        if (!isCreator && !isMember) {
+            throw new ResourceNotFoundException(
+                    "User is not a member of this group");
+        }
+    }
+
+    private BigDecimal money(BigDecimal amount) {
+
+        if (amount == null) {
+            throw new IllegalArgumentException(
+                    "Share amount is required");
+        }
+
+        if (amount.compareTo(BigDecimal.ZERO) < 0) {
+            throw new IllegalArgumentException(
+                    "Share amount cannot be negative");
+        }
+
+        if (amount.scale() > 2) {
+            throw new IllegalArgumentException(
+                    "Share amount must have at most two decimal places");
+        }
+
+        return amount.setScale(2, RoundingMode.UNNECESSARY);
+    }
+
+    private boolean isPaid(GroupExpenseSplit split) {
+        return split.getPaymentStatus() == SplitPaymentStatus.PAID;
+    }
+
+    private void releaseUnpaidSplit(GroupExpenseSplit split) {
+
+        List<SplitPayment> payments =
+                new ArrayList<>(paymentRepository.findBySplit(split));
+
+        for (SplitPayment payment : payments) {
+
+            if (payment.getStatus() == PaymentStatus.PENDING) {
+                payment.setStatus(PaymentStatus.REJECTED);
+                payment.setPendingSplitId(null);
+            }
+
+            payment.setSplit(null);
+        }
+
+        if (!payments.isEmpty()) {
+            paymentRepository.saveAll(payments);
+        }
+
+        splitRepository.delete(split);
+    }
+
+    private void updatePendingAmount(
+            GroupExpenseSplit split,
+            BigDecimal amount) {
+
+        List<SplitPayment> pending =
+                paymentRepository.findBySplitAndStatus(
+                        split,
+                        PaymentStatus.PENDING);
+
+        for (SplitPayment payment : pending) {
+            payment.setAmount(amount);
+        }
+
+        if (!pending.isEmpty()) {
+            paymentRepository.saveAll(pending);
+        }
+    }
+
     @Override
     public List<GroupExpenseSplit> getSplits(
             Long groupId,
@@ -105,6 +202,7 @@ public class GroupExpenseSplitServiceImpl
     }
 
     @Override
+    @Transactional
     public GroupExpenseSplit addSplit(
             Long groupId,
             Long expenseId,
@@ -115,7 +213,7 @@ public class GroupExpenseSplitServiceImpl
 
         ExpenseGroup group = getGroup(groupId);
 
-        verifyGroupAccess(group, loggedInUser);
+        verifyCreator(group, loggedInUser);
 
         GroupExpense expense =
                 getExpense(groupId, expenseId);
@@ -126,168 +224,168 @@ public class GroupExpenseSplitServiceImpl
                                 new ResourceNotFoundException(
                                         "User not found"));
 
-        /*
-         * Make sure the selected user belongs
-         * to this group.
-         */
-        if (!group.getCreatedBy()
-                .getId()
-                .equals(splitUser.getId())
-                && !memberRepository
-                .existsByGroupAndUser(
-                        group,
-                        splitUser)) {
+        ensureParticipant(group, splitUser);
 
-            throw new ResourceNotFoundException(
-                    "User is not a member of this group");
-        }
+        BigDecimal exactAmount = money(shareAmount);
 
-        /*
-         * Amount validation.
-         */
-        if (shareAmount == null) {
-            throw new IllegalArgumentException(
-                    "Share amount is required");
-        }
-
-        if (shareAmount.compareTo(BigDecimal.ZERO) < 0) {
-            throw new IllegalArgumentException(
-                    "Share amount cannot be negative");
-        }
-
-        /*
-         * Get existing splits.
-         */
-        List<GroupExpenseSplit> existingSplits =
-                new ArrayList<>(
-                        splitRepository.findByGroupExpense(
-                                expense));
-
-        /*
-         * Do not allow the same person to be
-         * added twice.
-         */
         boolean alreadyExists =
-                existingSplits.stream()
+                splitRepository.findByGroupExpense(expense)
+                        .stream()
                         .anyMatch(split ->
                                 split.getUser()
                                         .getId()
-                                        .equals(
-                                                splitUser.getId()));
+                                        .equals(splitUser.getId()));
 
         if (alreadyExists) {
-            throw new UserAlreadyExistsException(
+            throw new IllegalArgumentException(
                     "User already has a split for this expense");
         }
 
-        BigDecimal expenseAmount =
-                expense.getAmount()
-                        .setScale(2, RoundingMode.HALF_UP);
-
-        shareAmount =
-                shareAmount.setScale(
-                        2,
-                        RoundingMode.HALF_UP);
-
-        /*
-         * The amount entered for the new person
-         * is fixed.
-         *
-         * Example:
-         *
-         * Expense = 1200
-         * Father = 200
-         *
-         * Remaining = 1000
-         */
-        if (shareAmount.compareTo(expenseAmount) > 0) {
-            throw new IllegalArgumentException(
-                    "Share amount cannot be greater than the expense amount");
-        }
-
-        BigDecimal remainingAmount =
-                expenseAmount.subtract(shareAmount);
-
-        /*
-         * Add the new split first.
-         */
         GroupExpenseSplit newSplit =
                 GroupExpenseSplit.builder()
                         .groupExpense(expense)
                         .user(splitUser)
-                        .shareAmount(shareAmount)
+                        .shareAmount(exactAmount)
+                        .paymentStatus(SplitPaymentStatus.UNPAID)
                         .build();
 
-        existingSplits.add(newSplit);
-
-        /*
-         * If this is the first person,
-         * they get the entire expense amount
-         * only when no specific amount was entered.
-         *
-         * Since the user enters the amount,
-         * the entered amount is respected.
-         *
-         * For example:
-         * Expense = 1200
-         * First person enters 200
-         *
-         * There are no other people to distribute
-         * the remaining 1000 to, so the first person's
-         * share becomes 1200.
-         */
-        if (existingSplits.size() == 1) {
-
-            newSplit.setShareAmount(expenseAmount);
-
-            return splitRepository.save(newSplit);
-        }
-
-        /*
-         * Existing people share the remaining amount
-         * equally.
-         *
-         * Example:
-         *
-         * Harsh = 600
-         * Test User = 600
-         *
-         * Add Father = 200
-         *
-         * Remaining = 1000
-         *
-         * Harsh = 500
-         * Test User = 500
-         * Father = 200
-         */
-        List<GroupExpenseSplit> otherSplits =
-                existingSplits.stream()
-                        .filter(split ->
-                                !split.getUser()
-                                        .getId()
-                                        .equals(
-                                                splitUser.getId()))
-                        .toList();
-
-        distributeAmountEqually(
-                otherSplits,
-                remainingAmount);
-
-        /*
-         * Save the new split.
-         */
-        GroupExpenseSplit savedSplit =
-                splitRepository.save(newSplit);
-
-        /*
-         * Save the recalculated existing splits.
-         */
-        splitRepository.saveAll(otherSplits);
-
-        return savedSplit;
+        return splitRepository.save(newSplit);
     }
 
     @Override
+    @Transactional
+    public List<GroupExpenseSplit> saveDistribution(
+            Long groupId,
+            Long expenseId,
+            List<DistributionShareRequest> shares) {
+
+        User leader = getLoggedInUser();
+
+        ExpenseGroup group = getGroup(groupId);
+
+        verifyCreator(group, leader);
+
+        GroupExpense expense = getExpense(groupId, expenseId);
+
+        if (shares == null || shares.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "At least one share is required");
+        }
+
+        Map<Long, BigDecimal> requested = new LinkedHashMap<>();
+
+        for (DistributionShareRequest share : shares) {
+
+            if (share == null || share.getUserId() == null) {
+                throw new IllegalArgumentException(
+                        "User is required");
+            }
+
+            if (requested.containsKey(share.getUserId())) {
+                throw new IllegalArgumentException(
+                        "Duplicate participant");
+            }
+
+            User participant =
+                    userRepository.findById(share.getUserId())
+                            .orElseThrow(() ->
+                                    new ResourceNotFoundException(
+                                            "User not found"));
+
+            ensureParticipant(group, participant);
+
+            requested.put(
+                    share.getUserId(),
+                    money(share.getShareAmount()));
+        }
+
+        BigDecimal total = requested.values()
+                .stream()
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        BigDecimal expected = expense.getAmount()
+                .setScale(2, RoundingMode.HALF_UP);
+
+        if (total.compareTo(expected) != 0) {
+            throw new IllegalArgumentException(
+                    "Shares must total the expense amount of "
+                            + expected.toPlainString());
+        }
+
+        List<GroupExpenseSplit> existing =
+                new ArrayList<>(
+                        splitRepository.findByGroupExpense(expense));
+
+        Map<Long, GroupExpenseSplit> byUserId = new LinkedHashMap<>();
+
+        for (GroupExpenseSplit split : existing) {
+            byUserId.put(split.getUser().getId(), split);
+        }
+
+        for (GroupExpenseSplit split : existing) {
+
+            Long userId = split.getUser().getId();
+            BigDecimal amount = requested.get(userId);
+
+            if (amount == null) {
+
+                if (isPaid(split)) {
+                    throw new IllegalArgumentException(
+                            "Paid shares cannot be removed");
+                }
+
+                releaseUnpaidSplit(split);
+                continue;
+            }
+
+            BigDecimal current = split.getShareAmount()
+                    .setScale(2, RoundingMode.HALF_UP);
+
+            if (isPaid(split)) {
+
+                if (current.compareTo(amount) != 0) {
+                    throw new IllegalArgumentException(
+                            "Paid shares cannot be changed");
+                }
+
+                continue;
+            }
+
+            if (current.compareTo(amount) != 0) {
+                split.setShareAmount(amount);
+                splitRepository.save(split);
+                updatePendingAmount(split, amount);
+            }
+        }
+
+        for (Map.Entry<Long, BigDecimal> entry : requested.entrySet()) {
+
+            if (byUserId.containsKey(entry.getKey())) {
+                continue;
+            }
+
+            User participant =
+                    userRepository.findById(entry.getKey())
+                            .orElseThrow(() ->
+                                    new ResourceNotFoundException(
+                                            "User not found"));
+
+            splitRepository.save(
+                    GroupExpenseSplit.builder()
+                            .groupExpense(expense)
+                            .user(participant)
+                            .shareAmount(entry.getValue())
+                            .paymentStatus(SplitPaymentStatus.UNPAID)
+                            .build());
+        }
+
+        splitRepository.flush();
+
+        return splitRepository.findByGroupExpense(expense);
+    }
+
+    @Override
+    @Transactional
     public void deleteSplit(
             Long groupId,
             Long expenseId,
@@ -297,7 +395,7 @@ public class GroupExpenseSplitServiceImpl
 
         ExpenseGroup group = getGroup(groupId);
 
-        verifyGroupAccess(group, user);
+        verifyCreator(group, user);
 
         GroupExpense expense =
                 getExpense(groupId, expenseId);
@@ -307,120 +405,17 @@ public class GroupExpenseSplitServiceImpl
                         .filter(existing ->
                                 existing.getGroupExpense()
                                         .getId()
-                                        .equals(
-                                                expense.getId()))
+                                        .equals(expense.getId()))
                         .orElseThrow(() ->
                                 new ResourceNotFoundException(
                                         "Expense split not found"));
 
-        /*
-         * Remove the selected person.
-         */
-        splitRepository.delete(split);
-
-        /*
-         * Get remaining people after deletion.
-         */
-        List<GroupExpenseSplit> remainingSplits =
-                new ArrayList<>(
-                        splitRepository.findByGroupExpense(
-                                expense));
-
-        /*
-         * Redistribute the complete expense equally
-         * among the remaining people.
-         *
-         * Example:
-         *
-         * Expense = 1200
-         *
-         * Harsh = 500
-         * Test User = 500
-         * Father = 200
-         *
-         * Remove Father
-         *
-         * Harsh = 600
-         * Test User = 600
-         */
-        if (!remainingSplits.isEmpty()) {
-
-            BigDecimal expenseAmount =
-                    expense.getAmount()
-                            .setScale(
-                                    2,
-                                    RoundingMode.HALF_UP);
-
-            distributeAmountEqually(
-                    remainingSplits,
-                    expenseAmount);
-
-            splitRepository.saveAll(
-                    remainingSplits);
-        }
-    }
-
-    /**
-     * Divides an amount equally among all supplied splits.
-     *
-     * Any rounding difference is added to the first split
-     * so that the final total always exactly matches
-     * the required amount.
-     */
-    private void distributeAmountEqually(
-            List<GroupExpenseSplit> splits,
-            BigDecimal amount) {
-
-        if (splits == null || splits.isEmpty()) {
-            return;
+        if (isPaid(split)) {
+            throw new IllegalArgumentException(
+                    "Paid shares cannot be removed");
         }
 
-        amount =
-                amount.setScale(
-                        2,
-                        RoundingMode.HALF_UP);
-
-        int peopleCount = splits.size();
-
-        BigDecimal[] result =
-                amount.divideAndRemainder(
-                        BigDecimal.valueOf(
-                                peopleCount));
-
-        BigDecimal baseAmount =
-                amount.divide(
-                        BigDecimal.valueOf(
-                                peopleCount),
-                        2,
-                        RoundingMode.DOWN);
-
-        BigDecimal totalAssigned =
-                BigDecimal.ZERO;
-
-        for (int i = 0; i < splits.size(); i++) {
-
-            BigDecimal personAmount =
-                    baseAmount;
-
-            if (i == 0) {
-
-                personAmount =
-                        amount.subtract(
-                                baseAmount.multiply(
-                                        BigDecimal.valueOf(
-                                                peopleCount - 1)));
-            }
-
-            personAmount =
-                    personAmount.setScale(
-                            2,
-                            RoundingMode.HALF_UP);
-
-            splits.get(i)
-                    .setShareAmount(personAmount);
-
-            totalAssigned =
-                    totalAssigned.add(personAmount);
-        }
+        throw new IllegalArgumentException(
+                "Save an updated distribution whose shares still total the expense amount");
     }
 }

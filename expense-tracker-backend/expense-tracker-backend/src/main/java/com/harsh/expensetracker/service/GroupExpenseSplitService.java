@@ -1,7 +1,9 @@
 package com.harsh.expensetracker.service;
 
+import com.harsh.expensetracker.dto.DistributionShareRequest;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 public interface GroupExpenseSplitService {
@@ -12,7 +14,13 @@ public interface GroupExpenseSplitService {
             Long groupId,
             Long expenseId,
             Long userId,
-            java.math.BigDecimal shareAmount
+            BigDecimal shareAmount
+    );
+
+    List<GroupExpenseSplit> saveDistribution(
+            Long groupId,
+            Long expenseId,
+            List<DistributionShareRequest> shares
     );
 
     void deleteSplit(

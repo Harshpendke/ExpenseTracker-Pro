@@ -1,7 +1,9 @@
 package com.harsh.expensetracker.controller;
 
+import com.harsh.expensetracker.dto.SaveDistributionRequest;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.service.GroupExpenseSplitService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -63,6 +65,19 @@ public class GroupExpenseSplitController {
         return ResponseEntity
                 .status(HttpStatus.CREATED)
                 .body(split);
+    }
+
+    @PutMapping("/{groupId}/expenses/{expenseId}/splits")
+    public ResponseEntity<List<GroupExpenseSplit>> saveDistribution(
+            @PathVariable Long groupId,
+            @PathVariable Long expenseId,
+            @Valid @RequestBody SaveDistributionRequest request) {
+
+        return ResponseEntity.ok(
+                splitService.saveDistribution(
+                        groupId,
+                        expenseId,
+                        request.getShares()));
     }
 
     @DeleteMapping(

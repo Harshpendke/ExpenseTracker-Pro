@@ -6,6 +6,7 @@ import jakarta.validation.constraints.PositiveOrZero;
 import lombok.*;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 
 @Entity
 @Table(
@@ -39,4 +40,18 @@ public class GroupExpenseSplit {
     @PositiveOrZero(message = "Share amount cannot be negative")
     @Column(nullable = false, precision = 12, scale = 2)
     private BigDecimal shareAmount;
+
+    @Builder.Default
+    @Enumerated(EnumType.STRING)
+    @Column(name = "payment_status")
+    private SplitPaymentStatus paymentStatus = SplitPaymentStatus.UNPAID;
+
+    private LocalDateTime paidAt;
+
+    @PrePersist
+    public void onCreate() {
+        if (paymentStatus == null) {
+            paymentStatus = SplitPaymentStatus.UNPAID;
+        }
+    }
 }

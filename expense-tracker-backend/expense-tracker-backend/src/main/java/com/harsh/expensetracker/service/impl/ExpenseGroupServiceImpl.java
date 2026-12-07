@@ -11,6 +11,7 @@ import jakarta.persistence.EntityManager;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.ExpenseGroupService;
 import com.harsh.expensetracker.exception.AccessDeniedException;
@@ -32,6 +33,7 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
     private final GroupMemberRepository groupMemberRepository;
     private final GroupExpenseRepository groupExpenseRepository;
     private final GroupExpenseSplitRepository groupExpenseSplitRepository;
+    private final SplitPaymentRepository splitPaymentRepository;
     private final UserRepository userRepository;
     private final EntityManager entityManager;
 
@@ -150,6 +152,10 @@ public class ExpenseGroupServiceImpl implements ExpenseGroupService {
         // Bulk deletes run immediately in foreign-key order.
         // Clearing the persistence context afterwards stops Hibernate
         // from flushing the already-loaded children after their rows are gone.
+        splitPaymentRepository.detachSplitsForGroup(id);
+        splitPaymentRepository.detachExpensesForGroup(id);
+        splitPaymentRepository.detachGroup(id);
+
         List<GroupExpense> groupExpenses =
                 groupExpenseRepository.findByGroup(group);
 

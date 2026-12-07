@@ -1,0 +1,44 @@
+package com.harsh.expensetracker.repository;
+
+import com.harsh.expensetracker.entity.GroupExpenseSplit;
+import com.harsh.expensetracker.entity.PaymentStatus;
+import com.harsh.expensetracker.entity.SplitPayment;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+
+@Repository
+public interface SplitPaymentRepository extends JpaRepository<SplitPayment, Long> {
+
+    List<SplitPayment> findByGroupRefOrderByCreatedAtDesc(Long groupRef);
+
+    List<SplitPayment> findBySplit(GroupExpenseSplit split);
+
+    List<SplitPayment> findBySplitAndStatus(
+            GroupExpenseSplit split,
+            PaymentStatus status);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update SplitPayment p set p.split = null where p.expenseRef = :expenseId")
+    void detachSplitsForExpense(@Param("expenseId") Long expenseId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update SplitPayment p set p.expense = null where p.expenseRef = :expenseId")
+    void detachExpense(@Param("expenseId") Long expenseId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update SplitPayment p set p.split = null where p.groupRef = :groupId")
+    void detachSplitsForGroup(@Param("groupId") Long groupId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update SplitPayment p set p.expense = null where p.groupRef = :groupId")
+    void detachExpensesForGroup(@Param("groupId") Long groupId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update SplitPayment p set p.group = null where p.groupRef = :groupId")
+    void detachGroup(@Param("groupId") Long groupId);
+}
