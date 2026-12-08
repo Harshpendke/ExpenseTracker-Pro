@@ -20,8 +20,13 @@ import org.springframework.stereotype.Component;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * Spring AI + Ollama backed spending insights provider.
@@ -38,6 +43,7 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
     public static final String ENGINE_ID = "SPRING_AI_OLLAMA";
 
     private static final ObjectMapper OBJECT_MAPPER = JsonMapper.builder().build();
+    private static final ExecutorService AI_CALL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
 
     private static final String SYSTEM_PROMPT = """
             You are a personal finance analyst inside ExpenseTracker-Pro.
@@ -70,7 +76,7 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             RuleBasedSpendingInsightsProvider fallbackProvider,
             ObjectProvider<ChatClient.Builder> chatClientBuilderProvider,
             @Value("${app.ai.enabled:true}") boolean aiEnabled,
-            @Value("${spring.ai.ollama.chat.options.model:llama3.2}") String configuredModel,
+            @Value("${spring.ai.ollama.chat.model:${spring.ai.ollama.chat.options.model:llama3.2}}") String configuredModel,
             @Value("${app.ai.timeout-seconds:15}") long timeoutSeconds) {
         this.fallbackProvider = fallbackProvider;
         this.chatClientBuilderProvider = chatClientBuilderProvider;
@@ -104,14 +110,14 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             String summaryJson = serializeAnonymizedSummary(baseline);
             ChatClient chatClient = builder.build();
 
-            String rawContent = CompletableFuture.supplyAsync(() ->
-                            chatClient.prompt()
-                                    .system(SYSTEM_PROMPT)
-                                    .user("Verified monthly spending summary:\n" + summaryJson)
-                                    .call()
-                                    .content()
-                    )
-                    .get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
+            String rawContent = executeWithTimeout(() ->
+                    chatClient.prompt()
+                            .system(SYSTEM_PROMPT)
+                            .user("Verified monthly spending summary:\n" + summaryJson)
+                            .call()
+                            .content(),
+                    timeoutSeconds
+            );
 
             AiSpendingNarrative narrative = parseNarrative(rawContent);
             if (narrative == null) {
@@ -127,13 +133,31 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
                     .fallbackReason(null)
                     .aiNarrative(narrative)
                     .build();
+        } catch (TimeoutException ex) {
+            log.warn("Ollama spending insights timed out after {}s; using rule-based fallback", timeoutSeconds);
+            return withFallback(baseline, "Local AI service (Ollama) request timed out; showing rule-based analysis.");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             log.warn("Ollama spending insights call interrupted; falling back to rule-based analysis");
             return withFallback(baseline, "Local AI service (Ollama) request was interrupted; showing rule-based analysis.");
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            log.warn("Ollama unavailable for spending insights ({}); using rule-based fallback", cause.getClass().getSimpleName());
+            return withFallback(baseline, "Local AI service (Ollama) is unavailable; showing rule-based analysis.");
         } catch (Exception ex) {
             log.warn("Ollama unavailable for spending insights ({}); using rule-based fallback", ex.getClass().getSimpleName());
             return withFallback(baseline, "Local AI service (Ollama) is unavailable; showing rule-based analysis.");
+        }
+    }
+
+    static String executeWithTimeout(Supplier<String> task, long timeoutSeconds)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        Future<String> future = AI_CALL_EXECUTOR.submit(task::get);
+        try {
+            return future.get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
+        } catch (TimeoutException | InterruptedException ex) {
+            future.cancel(true);
+            throw ex;
         }
     }
 
@@ -187,12 +211,13 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             String jsonSlice = cleaned.substring(firstBrace, lastBrace + 1);
             try {
                 AiSpendingNarrative parsed = OBJECT_MAPPER.readValue(jsonSlice, AiSpendingNarrative.class);
-                if (parsed != null && hasUsefulContent(parsed)) {
-                    if (parsed.getActionPlan() == null) {
-                        parsed.setActionPlan(List.of());
-                    }
-                    return parsed;
+                if (parsed == null || !hasUsefulContent(parsed)) {
+                    return null;
                 }
+                if (parsed.getActionPlan() == null) {
+                    parsed.setActionPlan(List.of());
+                }
+                return parsed;
             } catch (Exception ignored) {
                 // Fall back cleanly if the model returned non-JSON prose below
             }

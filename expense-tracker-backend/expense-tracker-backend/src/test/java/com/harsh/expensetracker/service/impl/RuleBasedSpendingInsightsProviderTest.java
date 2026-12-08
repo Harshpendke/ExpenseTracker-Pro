@@ -67,6 +67,9 @@ class RuleBasedSpendingInsightsProviderTest {
         SpendingInsightsResponse response = provider.analyze(input);
 
         assertEquals("EXPLAINABLE_RULE_BASED", response.getAnalysisEngine());
+        assertFalse(response.isAiEnhanced());
+        assertFalse(response.isFallbackUsed());
+        assertNull(response.getFallbackReason());
         assertEquals("2026-12", response.getMonth());
         assertFalse(response.isHasExpenses());
         assertFalse(response.isHasHistoricalData());

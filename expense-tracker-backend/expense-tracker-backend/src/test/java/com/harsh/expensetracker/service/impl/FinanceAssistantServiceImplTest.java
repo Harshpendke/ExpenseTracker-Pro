@@ -212,4 +212,83 @@ class FinanceAssistantServiceImplTest {
         assertTrue(response.getAnswer().contains("only answer questions about your own"));
         verifyNoInteractions(chatModel);
     }
+
+    @Test
+    void fallsBackImmediatelyWhenAiDisabledByConfiguration() {
+        stubAliceExpenses();
+        FinanceAssistantServiceImpl disabledService = new FinanceAssistantServiceImpl(
+                expenseRepository,
+                budgetRepository,
+                userRepository,
+                new RuleBasedSpendingInsightsProvider(),
+                builderProvider,
+                false,
+                "llama3.2",
+                5L
+        );
+
+        FinanceChatResponse response = disabledService.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("Why did my expenses increase this month?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertTrue(response.getFallbackReason().contains("disabled"));
+        assertTrue(response.getAnswer().contains("increased"));
+        verifyNoInteractions(chatModel);
+    }
+
+    @Test
+    void fallsBackWhenOllamaChatTimesOut() {
+        stubAliceExpenses();
+        when(chatModel.call(any(Prompt.class))).thenAnswer(inv -> {
+            Thread.sleep(2500);
+            return new ChatResponse(List.of(new Generation(new AssistantMessage("late"))));
+        });
+
+        FinanceAssistantServiceImpl fastTimeoutService = new FinanceAssistantServiceImpl(
+                expenseRepository,
+                budgetRepository,
+                userRepository,
+                new RuleBasedSpendingInsightsProvider(),
+                builderProvider,
+                true,
+                "llama3.2",
+                1L
+        );
+
+        FinanceChatResponse response = fastTimeoutService.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("Which category consumes most of my money?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertTrue(response.getFallbackReason().contains("timed out"));
+        assertTrue(response.getAnswer().contains("Food"));
+    }
+
+    @Test
+    void fallsBackWhenOllamaReturnsBlankAnswer() {
+        stubAliceExpenses();
+        when(chatModel.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage("   ")))));
+
+        FinanceChatResponse response = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("How can I save money next month?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertTrue(response.getFallbackReason().contains("empty"));
+        assertFalse(response.getAnswer().isBlank());
+    }
 }

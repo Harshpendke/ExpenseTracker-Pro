@@ -46,15 +46,18 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
 
     @Override
     public SpendingInsightsResponse analyze(SpendingAnalysisInput input) {
-        YearMonth currentMonth = input.getTargetMonth() != null
-                ? input.getTargetMonth()
+        SpendingAnalysisInput safeInput = input != null
+                ? input
+                : SpendingAnalysisInput.builder().build();
+        YearMonth currentMonth = safeInput.getTargetMonth() != null
+                ? safeInput.getTargetMonth()
                 : YearMonth.now();
         YearMonth previousMonth = currentMonth.minusMonths(1);
 
-        List<Expense> currentExpenses = safeList(input.getCurrentMonthExpenses());
-        List<Expense> previousExpenses = safeList(input.getPreviousMonthExpenses());
-        List<Expense> baselineExpenses = safeList(input.getPriorBaselineExpenses());
-        List<Budget> budgets = safeList(input.getBudgets());
+        List<Expense> currentExpenses = safeList(safeInput.getCurrentMonthExpenses());
+        List<Expense> previousExpenses = safeList(safeInput.getPreviousMonthExpenses());
+        List<Expense> baselineExpenses = safeList(safeInput.getPriorBaselineExpenses());
+        List<Budget> budgets = safeList(safeInput.getBudgets());
 
         BigDecimal currentTotal = sumExpenses(currentExpenses);
         BigDecimal previousTotal = sumExpenses(previousExpenses);
@@ -123,7 +126,7 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
         return SpendingInsightsResponse.builder()
                 .analysisEngine(ENGINE_ID)
                 .aiEnhanced(false)
-                .fallbackUsed(hasExpenses)
+                .fallbackUsed(false)
                 .model(null)
                 .fallbackReason(null)
                 .month(currentMonth.toString())

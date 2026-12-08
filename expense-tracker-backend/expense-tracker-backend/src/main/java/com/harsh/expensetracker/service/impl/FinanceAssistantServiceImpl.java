@@ -38,8 +38,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 @Slf4j
@@ -88,7 +88,7 @@ public class FinanceAssistantServiceImpl implements FinanceAssistantService {
             RuleBasedSpendingInsightsProvider ruleBasedProvider,
             ObjectProvider<ChatClient.Builder> chatClientBuilderProvider,
             @Value("${app.ai.enabled:true}") boolean aiEnabled,
-            @Value("${spring.ai.ollama.chat.options.model:llama3.2}") String configuredModel,
+            @Value("${spring.ai.ollama.chat.model:${spring.ai.ollama.chat.options.model:llama3.2}}") String configuredModel,
             @Value("${app.ai.timeout-seconds:15}") long timeoutSeconds) {
         this.expenseRepository = expenseRepository;
         this.budgetRepository = budgetRepository;
@@ -168,14 +168,14 @@ public class FinanceAssistantServiceImpl implements FinanceAssistantService {
                     + "\n</user_question>";
 
             ChatClient chatClient = builder.build();
-            String answer = CompletableFuture.supplyAsync(() ->
-                            chatClient.prompt()
-                                    .system(SYSTEM_PROMPT)
-                                    .user(userPrompt)
-                                    .call()
-                                    .content()
-                    )
-                    .get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
+            String answer = OllamaSpendingInsightsProvider.executeWithTimeout(() ->
+                    chatClient.prompt()
+                            .system(SYSTEM_PROMPT)
+                            .user(userPrompt)
+                            .call()
+                            .content(),
+                    timeoutSeconds
+            );
 
             if (answer == null || answer.isBlank()) {
                 log.warn("Ollama returned empty chat answer; using rule-based fallback");
@@ -192,11 +192,20 @@ public class FinanceAssistantServiceImpl implements FinanceAssistantService {
                     .fallbackReason(null)
                     .dataSourcesUsed(sources)
                     .build();
+        } catch (TimeoutException ex) {
+            log.warn("Ollama chat request timed out after {}s; using rule-based fallback", timeoutSeconds);
+            return buildFallbackResponse(sanitizedQuestion, insights, sources,
+                    "Local AI service (Ollama) request timed out; showing rule-based answer.");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             log.warn("Ollama chat request interrupted; using rule-based fallback");
             return buildFallbackResponse(sanitizedQuestion, insights, sources,
                     "Local AI service (Ollama) request was interrupted; showing rule-based answer.");
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            log.warn("Ollama unavailable for finance chat ({}); using rule-based fallback", cause.getClass().getSimpleName());
+            return buildFallbackResponse(sanitizedQuestion, insights, sources,
+                    "Local AI service (Ollama) is unavailable; showing rule-based answer.");
         } catch (Exception ex) {
             log.warn("Ollama unavailable for finance chat ({}); using rule-based fallback", ex.getClass().getSimpleName());
             return buildFallbackResponse(sanitizedQuestion, insights, sources,

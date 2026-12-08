@@ -6,6 +6,7 @@ import com.harsh.expensetracker.entity.Expense;
 import com.harsh.expensetracker.entity.Role;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.service.SpendingAnalysisInput;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -15,12 +16,26 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.ollama.OllamaChatModel;
+import org.springframework.ai.ollama.api.OllamaApi;
+import org.springframework.ai.ollama.api.OllamaChatOptions;
+import org.springframework.ai.retry.RetryUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.retry.RetryPolicy;
+import org.springframework.core.retry.RetryTemplate;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -163,9 +178,15 @@ class OllamaSpendingInsightsProviderTest {
     }
 
     @Test
-    void fallsBackWhenOllamaTimesOut() {
+    void fallsBackWhenOllamaTimesOut() throws InterruptedException {
+        CountDownLatch interrupted = new CountDownLatch(1);
         when(chatModelDelegate.call(any(Prompt.class))).thenAnswer(inv -> {
-            Thread.sleep(2500);
+            try {
+                Thread.sleep(2500);
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+                throw new RuntimeException(ex);
+            }
             return new ChatResponse(List.of(new Generation(new AssistantMessage("{}"))));
         });
 
@@ -177,6 +198,8 @@ class OllamaSpendingInsightsProviderTest {
         assertFalse(response.isAiEnhanced());
         assertTrue(response.isFallbackUsed());
         assertEquals("EXPLAINABLE_RULE_BASED", response.getAnalysisEngine());
+        assertTrue(response.getFallbackReason().contains("timed out"));
+        assertTrue(interrupted.await(2, TimeUnit.SECONDS), "Timed-out AI task should be interrupted");
         assertEquals(new BigDecimal("4000.00"), response.getTotalMonthlySpending());
     }
 
@@ -199,5 +222,203 @@ class OllamaSpendingInsightsProviderTest {
         assertFalse(response.isAiEnhanced());
         assertFalse(response.isFallbackUsed());
         verifyNoInteractions(chatModelDelegate);
+    }
+
+    @Test
+    void fallsBackImmediatelyWhenAiDisabledThroughConfiguration() {
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, false, "llama3.2", 5L);
+
+        SpendingInsightsResponse response = provider.analyze(sampleInput());
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertEquals("EXPLAINABLE_RULE_BASED", response.getAnalysisEngine());
+        assertNull(response.getModel());
+        assertNull(response.getAiNarrative());
+        assertTrue(response.getFallbackReason().contains("disabled"));
+        assertEquals(new BigDecimal("4000.00"), response.getTotalMonthlySpending());
+        assertEquals("Food", response.getHighestCategory().getCategory());
+        assertFalse(response.getRecommendations().isEmpty());
+        verifyNoInteractions(chatModelDelegate);
+    }
+
+    @Test
+    void fallsBackWhenChatClientBuilderUnavailable() {
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ChatClient.Builder> emptyProvider = mock(ObjectProvider.class);
+        when(emptyProvider.getIfAvailable()).thenReturn(null);
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, emptyProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse response = provider.analyze(sampleInput());
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertEquals("EXPLAINABLE_RULE_BASED", response.getAnalysisEngine());
+        assertEquals(new BigDecimal("4000.00"), response.getTotalMonthlySpending());
+        assertFalse(response.getRecommendations().isEmpty());
+    }
+
+    @Test
+    void fallsBackWhenOllamaReturnsIncompleteEmptyJsonNarrative() {
+        String emptyJsonNarrative = """
+                {
+                  "summary": "   ",
+                  "categoryExplanation": "",
+                  "monthlyComparisonExplanation": "",
+                  "actionPlan": []
+                }
+                """;
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(emptyJsonNarrative)))));
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse response = provider.analyze(sampleInput());
+
+        assertFalse(response.isAiEnhanced());
+        assertTrue(response.isFallbackUsed());
+        assertEquals("EXPLAINABLE_RULE_BASED", response.getAnalysisEngine());
+        assertNull(response.getAiNarrative());
+        assertTrue(response.getFallbackReason().contains("incomplete"));
+        assertEquals(new BigDecimal("4000.00"), response.getTotalMonthlySpending());
+    }
+
+    @Test
+    void handlesAllHttpOllamaScenariosWithZeroRetriesAndDeterministicFallback() throws Exception {
+        // Scenario 1: Ollama HTTP server responds 200 OK with structured narrative
+        String ollamaBody = """
+                {
+                  "model": "llama3.2",
+                  "created_at": "2026-12-09T00:00:00Z",
+                  "message": {
+                    "role": "assistant",
+                    "content": "{\\"summary\\":\\"You spent ₹4,000 in December 2026.\\",\\"categoryExplanation\\":\\"Food is 75% of spending.\\",\\"monthlyComparisonExplanation\\":\\"Up 50% from November.\\",\\"actionPlan\\":[\\"Cook at home twice a week to save ₹500.\\"]}"
+                  },
+                  "done": true
+                }
+                """;
+        AtomicInteger attempts = new AtomicInteger();
+        HttpServer okServer = startStubOllamaServer(200, ollamaBody, 0L, attempts);
+        try {
+            OllamaSpendingInsightsProvider okProvider = buildHttpBackedProvider(
+                    "http://127.0.0.1:" + okServer.getAddress().getPort(), 5L);
+            SpendingInsightsResponse okResponse = okProvider.analyze(sampleInput());
+
+            assertEquals(1, attempts.get());
+            assertTrue(okResponse.isAiEnhanced());
+            assertFalse(okResponse.isFallbackUsed());
+            assertEquals("SPRING_AI_OLLAMA", okResponse.getAnalysisEngine());
+            assertEquals("llama3.2", okResponse.getModel());
+            assertNotNull(okResponse.getAiNarrative());
+            assertEquals(new BigDecimal("4000.00"), okResponse.getTotalMonthlySpending());
+        } finally {
+            okServer.stop(0);
+        }
+
+        // Scenario 2: Ollama stopped (closed local port) -> immediate rule-based fallback
+        int closedPort = findUnusedPort();
+        OllamaSpendingInsightsProvider stoppedProvider = buildHttpBackedProvider(
+                "http://127.0.0.1:" + closedPort, 5L);
+        SpendingInsightsResponse stoppedResponse = stoppedProvider.analyze(sampleInput());
+        assertFalse(stoppedResponse.isAiEnhanced());
+        assertTrue(stoppedResponse.isFallbackUsed());
+        assertEquals("EXPLAINABLE_RULE_BASED", stoppedResponse.getAnalysisEngine());
+        assertEquals(new BigDecimal("4000.00"), stoppedResponse.getTotalMonthlySpending());
+        assertFalse(stoppedResponse.getRecommendations().isEmpty());
+
+        // Scenario 3: Ollama request times out -> fallback without blocking
+        attempts.set(0);
+        HttpServer slowServer = startStubOllamaServer(200, ollamaBody, 2500L, attempts);
+        try {
+            OllamaSpendingInsightsProvider slowProvider = buildHttpBackedProvider(
+                    "http://127.0.0.1:" + slowServer.getAddress().getPort(), 1L);
+            SpendingInsightsResponse timeoutResponse = slowProvider.analyze(sampleInput());
+
+            assertEquals(1, attempts.get());
+            assertFalse(timeoutResponse.isAiEnhanced());
+            assertTrue(timeoutResponse.isFallbackUsed());
+            assertEquals("EXPLAINABLE_RULE_BASED", timeoutResponse.getAnalysisEngine());
+            assertTrue(timeoutResponse.getFallbackReason().contains("timed out"));
+            assertEquals(new BigDecimal("4000.00"), timeoutResponse.getTotalMonthlySpending());
+        } finally {
+            slowServer.stop(0);
+        }
+
+        // Scenario 4: Ollama returns HTTP 500 error -> single attempt (no retry loop) + fallback
+        attempts.set(0);
+        HttpServer errorServer = startStubOllamaServer(500, "{\"error\":\"model crashed\"}", 0L, attempts);
+        try {
+            OllamaSpendingInsightsProvider errorProvider = buildHttpBackedProvider(
+                    "http://127.0.0.1:" + errorServer.getAddress().getPort(), 5L);
+            SpendingInsightsResponse errorResponse = errorProvider.analyze(sampleInput());
+
+            assertEquals(1, attempts.get(), "Zero-retry policy must prevent retry delays when Ollama errors");
+            assertFalse(errorResponse.isAiEnhanced());
+            assertTrue(errorResponse.isFallbackUsed());
+            assertEquals("EXPLAINABLE_RULE_BASED", errorResponse.getAnalysisEngine());
+            assertEquals(new BigDecimal("4000.00"), errorResponse.getTotalMonthlySpending());
+        } finally {
+            errorServer.stop(0);
+        }
+    }
+
+    private OllamaSpendingInsightsProvider buildHttpBackedProvider(String baseUrl, long timeoutSeconds) {
+        OllamaApi ollamaApi = OllamaApi.builder()
+                .baseUrl(baseUrl)
+                .responseErrorHandler(RetryUtils.DEFAULT_RESPONSE_ERROR_HANDLER)
+                .build();
+        RetryTemplate zeroRetryTemplate = new RetryTemplate(RetryPolicy.builder().maxRetries(0).build());
+        OllamaChatModel chatModel = OllamaChatModel.builder()
+                .ollamaApi(ollamaApi)
+                .options(OllamaChatOptions.builder().model("llama3.2").build())
+                .retryTemplate(zeroRetryTemplate)
+                .build();
+
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ChatClient.Builder> httpBuilderProvider = mock(ObjectProvider.class);
+        when(httpBuilderProvider.getIfAvailable()).thenAnswer(inv -> ChatClient.builder(chatModel));
+
+        return new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, httpBuilderProvider, true, "llama3.2", timeoutSeconds);
+    }
+
+    private static HttpServer startStubOllamaServer(
+            int statusCode,
+            String responseBody,
+            long delayMillis,
+            AtomicInteger attempts) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/chat", exchange -> {
+            attempts.incrementAndGet();
+            try {
+                if (delayMillis > 0) {
+                    Thread.sleep(delayMillis);
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            byte[] bytes = responseBody.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            try {
+                exchange.sendResponseHeaders(statusCode, bytes.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(bytes);
+                }
+            } catch (IOException ignored) {
+                // Client disconnected after timeout
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static int findUnusedPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
     }
 }
