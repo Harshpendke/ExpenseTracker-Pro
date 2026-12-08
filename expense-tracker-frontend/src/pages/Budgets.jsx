@@ -96,6 +96,7 @@ function Budgets() {
       setModalOpen(false);
       await load();
       await refreshNotifications();
+      window.dispatchEvent(new CustomEvent("et:financial-data-changed"));
     } catch (err) {
       setFormError(getErrorMessage(err, "Unable to save budget"));
     } finally {
@@ -109,6 +110,7 @@ function Budgets() {
       await deleteBudget(pendingDelete.id);
       setPendingDelete(null);
       await load();
+      window.dispatchEvent(new CustomEvent("et:financial-data-changed"));
     } catch (err) {
       setError(getErrorMessage(err, "Unable to delete budget"));
       setPendingDelete(null);

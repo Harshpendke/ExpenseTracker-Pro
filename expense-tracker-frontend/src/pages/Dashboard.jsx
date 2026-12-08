@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
 import LoadingState from "../components/common/LoadingState";
+import SpendingInsightsSection from "../components/dashboard/SpendingInsightsSection";
 import { getBudgets, getBudgetSummary } from "../services/budgetService";
 import { getExpenses } from "../services/expenseService";
 import { getGroupExpenses, getGroups, getGroupSettlements } from "../services/groupService";
+import { getSpendingInsights } from "../services/insightsService";
 import {
   categoryColor,
   formatCurrency,
@@ -21,16 +23,41 @@ function Dashboard() {
   const [groups, setGroups] = useState([]);
   const [sharedExpenses, setSharedExpenses] = useState([]);
   const [settlements, setSettlements] = useState([]);
+  const [insights, setInsights] = useState(null);
+  const [insightsLoading, setInsightsLoading] = useState(true);
+  const [insightsError, setInsightsError] = useState("");
+  const [refreshingInsights, setRefreshingInsights] = useState(false);
 
-  const load = async () => {
+  const loadInsights = useCallback(async ({ silent = false } = {}) => {
+    if (silent) {
+      setRefreshingInsights(true);
+    } else {
+      setInsightsLoading(true);
+    }
+    setInsightsError("");
+    try {
+      const response = await getSpendingInsights();
+      setInsights(response.data || null);
+    } catch (err) {
+      setInsightsError(getErrorMessage(err, "Failed to load spending insights"));
+    } finally {
+      setInsightsLoading(false);
+      setRefreshingInsights(false);
+    }
+  }, []);
+
+  const load = useCallback(async () => {
     setLoading(true);
     setError("");
+    setInsightsLoading(true);
+    setInsightsError("");
 
     try {
-      const [expenseRes, budgetRes, groupRes] = await Promise.all([
+      const [expenseRes, budgetRes, groupRes, insightsRes] = await Promise.all([
         getExpenses(),
         getBudgets(),
         getGroups(),
+        getSpendingInsights().catch((err) => ({ __error: err })),
       ]);
 
       const expenseList = expenseRes.data || [];
@@ -39,6 +66,15 @@ function Dashboard() {
 
       setExpenses(expenseList);
       setGroups(groupList);
+
+      if (insightsRes?.__error) {
+        setInsightsError(
+          getErrorMessage(insightsRes.__error, "Failed to load spending insights")
+        );
+      } else {
+        setInsights(insightsRes?.data || null);
+      }
+      setInsightsLoading(false);
 
       const summaries = await Promise.all(
         budgetList.map(async (budget) => {
@@ -72,14 +108,24 @@ function Dashboard() {
       setSettlements(groupDetails.flatMap((item) => item.settlements));
     } catch (err) {
       setError(getErrorMessage(err, "Failed to load dashboard"));
+      setInsightsLoading(false);
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     load();
-  }, []);
+  }, [load]);
+
+  useEffect(() => {
+    const handleFinancialChange = () => {
+      loadInsights({ silent: true });
+    };
+    window.addEventListener("et:financial-data-changed", handleFinancialChange);
+    return () =>
+      window.removeEventListener("et:financial-data-changed", handleFinancialChange);
+  }, [loadInsights]);
 
   const totalSpending = useMemo(
     () => expenses.reduce((sum, item) => sum + Number(item.amount || 0), 0),
@@ -143,6 +189,14 @@ function Dashboard() {
           <div className="value">{sharedExpenses.length}</div>
         </article>
       </section>
+
+      <SpendingInsightsSection
+        insights={insights}
+        loading={insightsLoading}
+        error={insightsError}
+        refreshing={refreshingInsights}
+        onRefresh={() => loadInsights({ silent: true })}
+      />
 
       <section className="grid grid-2">
         <article className="card">

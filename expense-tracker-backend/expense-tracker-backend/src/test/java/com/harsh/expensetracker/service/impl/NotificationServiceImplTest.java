@@ -200,4 +200,29 @@ class NotificationServiceImplTest {
         assertThrows(AccessDeniedException.class, () -> notificationService.markAsRead(101L));
         verify(notificationRepository, never()).save(any());
     }
+
+    @Test
+    void marksAllUnreadNotificationsAsReadForCurrentUser() {
+        authenticate(alice);
+        Notification n1 = Notification.builder()
+                .id(101L).user(alice).budgetId(10L).category("Food")
+                .title("Warning").message("80%").type(NotificationType.WARNING)
+                .budgetPeriod(YearMonth.now().toString()).read(false).build();
+        Notification n2 = Notification.builder()
+                .id(102L).user(alice).budgetId(11L).category("Travel")
+                .title("Exceeded").message("100%").type(NotificationType.EXCEEDED)
+                .budgetPeriod(YearMonth.now().toString()).read(false).build();
+
+        when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(alice));
+        when(notificationRepository.findByUserAndReadFalse(alice)).thenReturn(List.of(n1, n2));
+        when(notificationRepository.findByUserOrderByCreatedAtDescIdDesc(alice)).thenReturn(List.of(n1, n2));
+
+        List<NotificationResponse> result = notificationService.markAllAsRead();
+
+        assertEquals(2, result.size());
+        assertTrue(result.stream().allMatch(NotificationResponse::isRead));
+        assertNotNull(n1.getReadAt());
+        assertNotNull(n2.getReadAt());
+        verify(notificationRepository).saveAll(List.of(n1, n2));
+    }
 }

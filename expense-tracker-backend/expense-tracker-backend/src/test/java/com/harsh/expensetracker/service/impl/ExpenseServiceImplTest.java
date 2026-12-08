@@ -1,8 +1,10 @@
 package com.harsh.expensetracker.service.impl;
 
+import com.harsh.expensetracker.dto.ExpenseResponse;
 import com.harsh.expensetracker.entity.Expense;
 import com.harsh.expensetracker.entity.Role;
 import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.NotificationService;
@@ -21,6 +23,8 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -123,5 +127,40 @@ class ExpenseServiceImplTest {
 
         verify(expenseRepository).delete(existing);
         verify(notificationService).evaluateUserBudgetsForCategory(user, "Food");
+    }
+
+    @Test
+    void getAllAndGetByIdEnforceUserIsolation() {
+        User other = User.builder().id(2L).email("other@example.com").role(Role.USER).build();
+        Expense own = Expense.builder()
+                .id(11L)
+                .user(user)
+                .title("Groceries")
+                .amount(new BigDecimal("500.00"))
+                .category("Food")
+                .date(LocalDate.now())
+                .build();
+        Expense others = Expense.builder()
+                .id(12L)
+                .user(other)
+                .title("Secret")
+                .amount(new BigDecimal("999.00"))
+                .category("Other")
+                .date(LocalDate.now())
+                .build();
+
+        when(expenseRepository.findByUser(user)).thenReturn(List.of(own));
+        when(expenseRepository.findById(11L)).thenReturn(Optional.of(own));
+        when(expenseRepository.findById(12L)).thenReturn(Optional.of(others));
+
+        List<ExpenseResponse> all = expenseService.getAllExpenses();
+        assertEquals(1, all.size());
+        assertEquals("Groceries", all.get(0).getTitle());
+
+        ExpenseResponse found = expenseService.getExpenseById(11L);
+        assertEquals(11L, found.getId());
+
+        assertThrows(ResourceNotFoundException.class, () -> expenseService.getExpenseById(12L));
+        assertThrows(ResourceNotFoundException.class, () -> expenseService.deleteExpense(12L));
     }
 }

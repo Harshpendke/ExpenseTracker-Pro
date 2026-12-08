@@ -8,12 +8,18 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.List;
 
 @Repository
 public interface ExpenseRepository extends JpaRepository<Expense, Long> {
 
     List<Expense> findByUser(User user);
+
+    List<Expense> findByUserAndDateBetweenOrderByDateDescIdDesc(
+            User user,
+            LocalDate startDate,
+            LocalDate endDate);
 
     @Query("SELECT COALESCE(SUM(e.amount), 0) " +
             "FROM Expense e " +

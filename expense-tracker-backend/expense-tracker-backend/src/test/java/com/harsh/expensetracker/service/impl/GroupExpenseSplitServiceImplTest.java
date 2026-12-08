@@ -1,0 +1,169 @@
+package com.harsh.expensetracker.service.impl;
+
+import com.harsh.expensetracker.dto.DistributionShareRequest;
+import com.harsh.expensetracker.entity.ExpenseGroup;
+import com.harsh.expensetracker.entity.GroupExpense;
+import com.harsh.expensetracker.entity.GroupExpenseSplit;
+import com.harsh.expensetracker.entity.Role;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
+import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.AccessDeniedException;
+import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import com.harsh.expensetracker.repository.GroupExpenseRepository;
+import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
+import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
+import com.harsh.expensetracker.repository.UserRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class GroupExpenseSplitServiceImplTest {
+
+    @Mock
+    private GroupExpenseSplitRepository splitRepository;
+
+    @Mock
+    private GroupExpenseRepository expenseRepository;
+
+    @Mock
+    private ExpenseGroupRepository groupRepository;
+
+    @Mock
+    private GroupMemberRepository memberRepository;
+
+    @Mock
+    private UserRepository userRepository;
+
+    @Mock
+    private SplitPaymentRepository paymentRepository;
+
+    @InjectMocks
+    private GroupExpenseSplitServiceImpl splitService;
+
+    private User creator;
+    private User member;
+    private ExpenseGroup group;
+    private GroupExpense expense;
+
+    @BeforeEach
+    void setUp() {
+        creator = User.builder().id(1L).fullName("Creator").email("creator@example.com").role(Role.USER).build();
+        member = User.builder().id(2L).fullName("Member").email("member@example.com").role(Role.USER).build();
+        group = ExpenseGroup.builder().id(10L).name("Trip").createdBy(creator).build();
+        expense = GroupExpense.builder()
+                .id(20L)
+                .group(group)
+                .paidBy(creator)
+                .title("Hotel")
+                .amount(new BigDecimal("1000.00"))
+                .date(LocalDate.now())
+                .build();
+
+        when(groupRepository.findById(10L)).thenReturn(Optional.of(group));
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+    }
+
+    private void authenticate(User user) {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(user.getEmail(), null, List.of())
+        );
+        when(userRepository.findByEmail(user.getEmail())).thenReturn(Optional.of(user));
+    }
+
+    private DistributionShareRequest share(Long userId, String amount) {
+        DistributionShareRequest req = new DistributionShareRequest();
+        req.setUserId(userId);
+        req.setShareAmount(new BigDecimal(amount));
+        return req;
+    }
+
+    @Test
+    void savesCustomDistributionWhenSharesTotalExpenseAmount() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of());
+        when(splitRepository.save(any(GroupExpenseSplit.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        splitService.saveDistribution(10L, 20L, List.of(
+                share(1L, "400.00"),
+                share(2L, "600.00")
+        ));
+
+        verify(splitRepository, times(2)).save(any(GroupExpenseSplit.class));
+        verify(splitRepository).flush();
+    }
+
+    @Test
+    void rejectsDistributionWhenSharesDoNotTotalExpenseAmount() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+
+        assertThrows(IllegalArgumentException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(
+                        share(1L, "400.00"),
+                        share(2L, "500.00")
+                )));
+    }
+
+    @Test
+    void rejectsNonCreatorModifyingDistribution() {
+        authenticate(member);
+
+        assertThrows(AccessDeniedException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(share(1L, "1000.00"))));
+    }
+
+    @Test
+    void rejectsModifyingPaidShare() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+
+        GroupExpenseSplit paidMemberSplit = GroupExpenseSplit.builder()
+                .id(31L)
+                .groupExpense(expense)
+                .user(member)
+                .shareAmount(new BigDecimal("600.00"))
+                .paymentStatus(SplitPaymentStatus.PAID)
+                .build();
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(paidMemberSplit));
+
+        assertThrows(IllegalArgumentException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(
+                        share(1L, "500.00"),
+                        share(2L, "500.00")
+                )));
+    }
+}

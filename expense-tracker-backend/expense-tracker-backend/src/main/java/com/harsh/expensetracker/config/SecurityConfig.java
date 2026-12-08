@@ -55,6 +55,9 @@ public class SecurityConfig {
                         // Expense endpoints require login
                         .requestMatchers("/api/expenses/**").authenticated()
 
+                        // Spending insights endpoints require login
+                        .requestMatchers("/api/insights/**").authenticated()
+
                         // Everything else requires authentication
                         .anyRequest().authenticated()
                 )

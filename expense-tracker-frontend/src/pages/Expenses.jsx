@@ -110,6 +110,7 @@ function Expenses() {
       setModalOpen(false);
       await load();
       await refreshNotifications();
+      window.dispatchEvent(new CustomEvent("et:financial-data-changed"));
     } catch (err) {
       setFormError(getErrorMessage(err, "Unable to save expense"));
     } finally {
@@ -124,6 +125,7 @@ function Expenses() {
       setPendingDelete(null);
       await load();
       await refreshNotifications();
+      window.dispatchEvent(new CustomEvent("et:financial-data-changed"));
     } catch (err) {
       setError(getErrorMessage(err, "Unable to delete expense"));
       setPendingDelete(null);

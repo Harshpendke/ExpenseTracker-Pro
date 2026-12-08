@@ -1,0 +1,282 @@
+package com.harsh.expensetracker;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDate;
+import java.time.YearMonth;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@Transactional
+class FullStackModuleIntegrationTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    private AuthSession registerAndLogin(String fullName, String email, String password) throws Exception {
+        String regBody = String.format(
+                "{\"fullName\":\"%s\",\"email\":\"%s\",\"password\":\"%s\"}",
+                fullName, email, password
+        );
+
+        MvcResult regRes = mockMvc.perform(post("/api/users/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(regBody))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long userId = objectMapper.readTree(regRes.getResponse().getContentAsString()).get("id").asLong();
+
+        String loginBody = String.format(
+                "{\"email\":\"%s\",\"password\":\"%s\"}",
+                email, password
+        );
+        MvcResult loginRes = mockMvc.perform(post("/api/users/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loginBody))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        JsonNode loginJson = objectMapper.readTree(loginRes.getResponse().getContentAsString());
+        return new AuthSession(userId, loginJson.get("token").asText());
+    }
+
+    @Test
+    void endToEndAuthExpensesBudgetsNotificationsInsightsAndIsolation() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession alice = registerAndLogin("Alice Test", "alice.int." + suffix + "@example.com", "Pass123!");
+        AuthSession bob = registerAndLogin("Bob Test", "bob.int." + suffix + "@example.com", "Pass123!");
+
+        // Unauthorized access check
+        mockMvc.perform(get("/api/insights/spending"))
+                .andExpect(status().isForbidden());
+
+        // Empty insights for Bob
+        mockMvc.perform(get("/api/insights/spending")
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasExpenses").value(false))
+                .andExpect(jsonPath("$.totalMonthlySpending").value(0));
+
+        // Create Food budget = 5000 for Alice
+        MvcResult budgetRes = mockMvc.perform(post("/api/budgets")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"Food\",\"amount\":5000.00}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long budgetId = objectMapper.readTree(budgetRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Previous month Food expense = 2000 for Alice
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate prevDate = currentMonth.minusMonths(1).atDay(10);
+        LocalDate currDate = currentMonth.atDay(5);
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Prev Food\",\"amount\":2000.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                prevDate)))
+                .andExpect(status().isCreated());
+
+        // Current month Food expense = 2000 (total Food = 4000 -> 80% budget warning)
+        MvcResult currFoodRes = mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Curr Food\",\"amount\":2000.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                currDate)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long currFoodId = objectMapper.readTree(currFoodRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Budget summary check (80% WARNING)
+        mockMvc.perform(get("/api/budgets/" + budgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("WARNING"))
+                .andExpect(jsonPath("$.percentageUsed").value(80.00));
+
+        // Notification created, unread count = 1, duplicate prevented on repeat expense update
+        mockMvc.perform(get("/api/notifications/unread-count")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.unreadCount").value(1));
+
+        MvcResult notifListRes = mockMvc.perform(get("/api/notifications")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andReturn();
+        long notifId = objectMapper.readTree(notifListRes.getResponse().getContentAsString()).get(0).get("id").asLong();
+
+        // Cross-user isolation on notification
+        mockMvc.perform(patch("/api/notifications/" + notifId + "/read")
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isForbidden());
+
+        // Mark as read by Alice
+        mockMvc.perform(patch("/api/notifications/" + notifId + "/read")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.read").value(true));
+
+        // Update current Food expense to 3500 -> +75% vs prev month (2000) & total 5500 (>100% budget)
+        mockMvc.perform(put("/api/expenses/" + currFoodId)
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Curr Food Updated\",\"amount\":3500.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                currDate)))
+                .andExpect(status().isOk());
+
+        // Add Shopping expense = 1500
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Mall\",\"amount\":1500.00,\"category\":\"Shopping\",\"date\":\"%s\"}",
+                                currDate)))
+                .andExpect(status().isCreated());
+
+        // Verify AI Spending Insights reflects updated DB state (Food 3500 + Shopping 1500 = 5000)
+        mockMvc.perform(get("/api/insights/spending")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasExpenses").value(true))
+                .andExpect(jsonPath("$.totalMonthlySpending").value(5000.00))
+                .andExpect(jsonPath("$.highestCategory.category").value("Food"))
+                .andExpect(jsonPath("$.monthlyComparison.previousMonthTotal").value(2000.00))
+                .andExpect(jsonPath("$.monthlyComparison.changePercent").value(150.00))
+                .andExpect(jsonPath("$.categoryAnalysis[0].unusualIncrease").value(true));
+
+        // Bob's insights remain completely isolated and empty
+        mockMvc.perform(get("/api/insights/spending")
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasExpenses").value(false))
+                .andExpect(jsonPath("$.totalMonthlySpending").value(0));
+
+        // Mark all notifications read for Alice
+        mockMvc.perform(patch("/api/notifications/read-all")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/notifications/unread-count")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.unreadCount").value(0));
+    }
+
+    @Test
+    void endToEndGroupsCustomSplitsPaymentsAndSettlements() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession creator = registerAndLogin("Creator User", "creator.int." + suffix + "@example.com", "Pass123!");
+        AuthSession member = registerAndLogin("Member User", "member.int." + suffix + "@example.com", "Pass123!");
+
+        // Create group
+        MvcResult groupRes = mockMvc.perform(post("/api/groups")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Weekend Trip\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long groupId = objectMapper.readTree(groupRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Add member by email
+        mockMvc.perform(post("/api/groups/" + groupId + "/members")
+                        .param("email", "member.int." + suffix + "@example.com")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+
+        // Create shared expense (1000.00 paid by creator)
+        MvcResult expRes = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Villa\",\"amount\":1000.00,\"category\":\"Stay\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expenseId = objectMapper.readTree(expRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Invalid split total rejected
+        mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expenseId + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":400.00},{\"userId\":%d,\"shareAmount\":500.00}]}",
+                                creator.userId(), member.userId())))
+                .andExpect(status().isBadRequest());
+
+        // Valid custom split distribution saved
+        MvcResult splitsRes = mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expenseId + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":400.00},{\"userId\":%d,\"shareAmount\":600.00}]}",
+                                creator.userId(), member.userId())))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        JsonNode splitsJson = objectMapper.readTree(splitsRes.getResponse().getContentAsString());
+        long memberSplitId = -1;
+        for (JsonNode s : splitsJson) {
+            if (s.get("user").get("id").asLong() == member.userId()) {
+                memberSplitId = s.get("id").asLong();
+            }
+        }
+        assertTrue(memberSplitId > 0);
+
+        // Settlements show Member owes Creator 600.00
+        mockMvc.perform(get("/api/groups/" + groupId + "/settlements")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].fromUser").value("Member User"))
+                .andExpect(jsonPath("$[0].toUser").value("Creator User"))
+                .andExpect(jsonPath("$[0].amount").value(600.00));
+
+        // Member requests in-app payment
+        MvcResult reqPayRes = mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expenseId + "/splits/" + memberSplitId + "/payment-requests")
+                        .header("Authorization", "Bearer " + member.token()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andReturn();
+        long paymentId = objectMapper.readTree(reqPayRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Creator confirms payment
+        mockMvc.perform(post("/api/groups/" + groupId + "/payments/" + paymentId + "/confirm")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRMED"));
+
+        // Payment history has CONFIRMED record and settlements are now empty
+        mockMvc.perform(get("/api/groups/" + groupId + "/payments")
+                        .header("Authorization", "Bearer " + member.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].status").value("CONFIRMED"));
+
+        mockMvc.perform(get("/api/groups/" + groupId + "/settlements")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isEmpty());
+    }
+
+    private record AuthSession(long userId, String token) {
+    }
+}
