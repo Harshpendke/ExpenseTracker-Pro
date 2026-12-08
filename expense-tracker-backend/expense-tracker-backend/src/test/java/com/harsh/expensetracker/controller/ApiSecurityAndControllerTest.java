@@ -1,12 +1,15 @@
 package com.harsh.expensetracker.controller;
 
 import com.harsh.expensetracker.config.SecurityConfig;
+import com.harsh.expensetracker.dto.FinanceChatRequest;
+import com.harsh.expensetracker.dto.FinanceChatResponse;
 import com.harsh.expensetracker.dto.SpendingInsightsResponse;
 import com.harsh.expensetracker.security.CustomUserDetailsService;
 import com.harsh.expensetracker.security.JwtAuthenticationFilter;
 import com.harsh.expensetracker.security.JwtService;
 import com.harsh.expensetracker.service.BudgetService;
 import com.harsh.expensetracker.service.ExpenseService;
+import com.harsh.expensetracker.service.FinanceAssistantService;
 import com.harsh.expensetracker.service.NotificationService;
 import com.harsh.expensetracker.service.SpendingInsightsService;
 import com.harsh.expensetracker.service.UserService;
@@ -56,6 +59,9 @@ class ApiSecurityAndControllerTest {
 
     @MockitoBean
     private SpendingInsightsService spendingInsightsService;
+
+    @MockitoBean
+    private FinanceAssistantService financeAssistantService;
 
     @MockitoBean
     private ExpenseService expenseService;
@@ -143,5 +149,48 @@ class ApiSecurityAndControllerTest {
 
         mockMvc.perform(patch("/api/notifications/read-all"))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void protectsAndValidatesFinanceAssistantChatEndpoint() throws Exception {
+        mockMvc.perform(post("/api/insights/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"Why did my expenses increase?\"}"))
+                .andExpect(status().isForbidden());
+
+        String token = jwtService.generateToken("alice@example.com");
+        when(customUserDetailsService.loadUserByUsername("alice@example.com"))
+                .thenReturn(new User("alice@example.com", "hashed", List.of()));
+
+        mockMvc.perform(post("/api/insights/chat")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"\"}"))
+                .andExpect(status().isBadRequest());
+
+        String tooLong = "x".repeat(501);
+        mockMvc.perform(post("/api/insights/chat")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"" + tooLong + "\"}"))
+                .andExpect(status().isBadRequest());
+
+        when(financeAssistantService.askQuestion(any(FinanceChatRequest.class)))
+                .thenReturn(FinanceChatResponse.builder()
+                        .answer("Food is your highest category at ₹3,000.")
+                        .month("2026-12")
+                        .aiEnhanced(true)
+                        .fallbackUsed(false)
+                        .model("llama3.2")
+                        .dataSourcesUsed(List.of("Monthly Expenses", "Category Breakdown"))
+                        .build());
+
+        mockMvc.perform(post("/api/insights/chat")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"Which category consumes most of my money?\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.aiEnhanced").value(true))
+                .andExpect(jsonPath("$.answer").value("Food is your highest category at ₹3,000."));
     }
 }

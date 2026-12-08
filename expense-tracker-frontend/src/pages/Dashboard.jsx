@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
 import LoadingState from "../components/common/LoadingState";
+import FinanceAssistantCard from "../components/dashboard/FinanceAssistantCard";
 import SpendingInsightsSection from "../components/dashboard/SpendingInsightsSection";
 import { getBudgets, getBudgetSummary } from "../services/budgetService";
 import { getExpenses } from "../services/expenseService";
@@ -197,6 +198,8 @@ function Dashboard() {
         refreshing={refreshingInsights}
         onRefresh={() => loadInsights({ silent: true })}
       />
+
+      <FinanceAssistantCard />
 
       <section className="grid grid-2">
         <article className="card">

@@ -122,6 +122,10 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
 
         return SpendingInsightsResponse.builder()
                 .analysisEngine(ENGINE_ID)
+                .aiEnhanced(false)
+                .fallbackUsed(hasExpenses)
+                .model(null)
+                .fallbackReason(null)
                 .month(currentMonth.toString())
                 .hasExpenses(hasExpenses)
                 .hasHistoricalData(hasHistoricalData)
@@ -133,6 +137,7 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
                 .categoryAnalysis(categoryAnalysis)
                 .recommendations(recommendations)
                 .savingsOpportunities(savingsOpportunities)
+                .aiNarrative(null)
                 .build();
     }
 
