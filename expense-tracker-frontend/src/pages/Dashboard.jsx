@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import EmptyState from "../components/common/EmptyState";
 import ErrorState from "../components/common/ErrorState";
@@ -8,7 +8,10 @@ import SpendingInsightsSection from "../components/dashboard/SpendingInsightsSec
 import { getBudgets, getBudgetSummary } from "../services/budgetService";
 import { getExpenses } from "../services/expenseService";
 import { getGroupExpenses, getGroups, getGroupSettlements } from "../services/groupService";
-import { getSpendingInsights } from "../services/insightsService";
+import {
+  getSpendingInsights,
+  invalidateSpendingInsightsCache,
+} from "../services/insightsService";
 import {
   categoryColor,
   formatCurrency,
@@ -28,8 +31,11 @@ function Dashboard() {
   const [insightsLoading, setInsightsLoading] = useState(true);
   const [insightsError, setInsightsError] = useState("");
   const [refreshingInsights, setRefreshingInsights] = useState(false);
+  const insightsReqIdRef = useRef(0);
+  const coreReqIdRef = useRef(0);
 
-  const loadInsights = useCallback(async ({ silent = false } = {}) => {
+  const loadInsights = useCallback(async ({ silent = false, forceRefresh = false } = {}) => {
+    const reqId = ++insightsReqIdRef.current;
     if (silent) {
       setRefreshingInsights(true);
     } else {
@@ -37,29 +43,32 @@ function Dashboard() {
     }
     setInsightsError("");
     try {
-      const response = await getSpendingInsights();
+      const response = await getSpendingInsights(undefined, { refresh: forceRefresh });
+      if (reqId !== insightsReqIdRef.current) return;
       setInsights(response.data || null);
     } catch (err) {
+      if (reqId !== insightsReqIdRef.current) return;
       setInsightsError(getErrorMessage(err, "Failed to load spending insights"));
     } finally {
-      setInsightsLoading(false);
-      setRefreshingInsights(false);
+      if (reqId === insightsReqIdRef.current) {
+        setInsightsLoading(false);
+        setRefreshingInsights(false);
+      }
     }
   }, []);
 
-  const load = useCallback(async () => {
+  const loadCore = useCallback(async () => {
+    const reqId = ++coreReqIdRef.current;
     setLoading(true);
     setError("");
-    setInsightsLoading(true);
-    setInsightsError("");
 
     try {
-      const [expenseRes, budgetRes, groupRes, insightsRes] = await Promise.all([
+      const [expenseRes, budgetRes, groupRes] = await Promise.all([
         getExpenses(),
         getBudgets(),
         getGroups(),
-        getSpendingInsights().catch((err) => ({ __error: err })),
       ]);
+      if (reqId !== coreReqIdRef.current) return;
 
       const expenseList = expenseRes.data || [];
       const budgetList = budgetRes.data || [];
@@ -68,60 +77,57 @@ function Dashboard() {
       setExpenses(expenseList);
       setGroups(groupList);
 
-      if (insightsRes?.__error) {
-        setInsightsError(
-          getErrorMessage(insightsRes.__error, "Failed to load spending insights")
-        );
-      } else {
-        setInsights(insightsRes?.data || null);
-      }
-      setInsightsLoading(false);
+      const [summaries, groupDetails] = await Promise.all([
+        Promise.all(
+          budgetList.map(async (budget) => {
+            const summary = await getBudgetSummary(budget.id);
+            return { id: budget.id, ...summary.data };
+          })
+        ),
+        Promise.all(
+          groupList.map(async (group) => {
+            const [expenseResult, settlementResult] = await Promise.allSettled([
+              getGroupExpenses(group.id),
+              getGroupSettlements(group.id),
+            ]);
 
-      const summaries = await Promise.all(
-        budgetList.map(async (budget) => {
-          const summary = await getBudgetSummary(budget.id);
-          return { id: budget.id, ...summary.data };
-        })
-      );
+            return {
+              expenses:
+                expenseResult.status === "fulfilled"
+                  ? expenseResult.value.data || []
+                  : [],
+              settlements:
+                settlementResult.status === "fulfilled"
+                  ? settlementResult.value.data || []
+                  : [],
+            };
+          })
+        ),
+      ]);
+      if (reqId !== coreReqIdRef.current) return;
+
       setBudgetSummaries(summaries);
-
-      const groupDetails = await Promise.all(
-        groupList.map(async (group) => {
-          const [expenseResult, settlementResult] = await Promise.allSettled([
-            getGroupExpenses(group.id),
-            getGroupSettlements(group.id),
-          ]);
-
-          return {
-            expenses:
-              expenseResult.status === "fulfilled"
-                ? expenseResult.value.data || []
-                : [],
-            settlements:
-              settlementResult.status === "fulfilled"
-                ? settlementResult.value.data || []
-                : [],
-          };
-        })
-      );
-
       setSharedExpenses(groupDetails.flatMap((item) => item.expenses));
       setSettlements(groupDetails.flatMap((item) => item.settlements));
     } catch (err) {
+      if (reqId !== coreReqIdRef.current) return;
       setError(getErrorMessage(err, "Failed to load dashboard"));
-      setInsightsLoading(false);
     } finally {
-      setLoading(false);
+      if (reqId === coreReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    loadCore();
+    loadInsights();
+  }, [loadCore, loadInsights]);
 
   useEffect(() => {
     const handleFinancialChange = () => {
-      loadInsights({ silent: true });
+      invalidateSpendingInsightsCache();
+      loadInsights({ silent: true, forceRefresh: true });
     };
     window.addEventListener("et:financial-data-changed", handleFinancialChange);
     return () =>
@@ -158,7 +164,7 @@ function Dashboard() {
   if (error) {
     return (
       <div className="page">
-        <ErrorState message={error} onRetry={load} />
+        <ErrorState message={error} onRetry={loadCore} />
       </div>
     );
   }
@@ -196,7 +202,7 @@ function Dashboard() {
         loading={insightsLoading}
         error={insightsError}
         refreshing={refreshingInsights}
-        onRefresh={() => loadInsights({ silent: true })}
+        onRefresh={() => loadInsights({ silent: Boolean(insights), forceRefresh: true })}
       />
 
       <FinanceAssistantCard />

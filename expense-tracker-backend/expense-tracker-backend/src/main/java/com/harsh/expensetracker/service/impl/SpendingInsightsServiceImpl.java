@@ -45,6 +45,12 @@ public class SpendingInsightsServiceImpl implements SpendingInsightsService {
     @Override
     @Transactional(readOnly = true)
     public SpendingInsightsResponse getSpendingInsights(YearMonth month) {
+        return getSpendingInsights(month, false);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public SpendingInsightsResponse getSpendingInsights(YearMonth month, boolean refresh) {
         User user = getLoggedInUser();
         YearMonth targetMonth = month != null ? month : YearMonth.now();
         YearMonth previousMonth = targetMonth.minusMonths(1);
@@ -81,11 +87,13 @@ public class SpendingInsightsServiceImpl implements SpendingInsightsService {
         List<Budget> budgets = budgetRepository.findByUser(user);
 
         SpendingAnalysisInput input = SpendingAnalysisInput.builder()
+                .userId(user.getId())
                 .targetMonth(targetMonth)
                 .currentMonthExpenses(currentMonthExpenses)
                 .previousMonthExpenses(previousMonthExpenses)
                 .priorBaselineExpenses(priorBaselineExpenses)
                 .budgets(budgets)
+                .forceRefresh(refresh)
                 .build();
 
         return spendingInsightsProvider.analyze(input);

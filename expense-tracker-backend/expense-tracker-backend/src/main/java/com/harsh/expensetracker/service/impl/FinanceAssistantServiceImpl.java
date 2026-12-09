@@ -203,10 +203,20 @@ public class FinanceAssistantServiceImpl implements FinanceAssistantService {
                     "Local AI service (Ollama) request was interrupted; showing rule-based answer.");
         } catch (ExecutionException ex) {
             Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            if (OllamaSpendingInsightsProvider.isTimeoutException(cause)) {
+                log.warn("Ollama chat request timed out after {}s; using rule-based fallback", timeoutSeconds);
+                return buildFallbackResponse(sanitizedQuestion, insights, sources,
+                        "Local AI service (Ollama) request timed out; showing rule-based answer.");
+            }
             log.warn("Ollama unavailable for finance chat ({}); using rule-based fallback", cause.getClass().getSimpleName());
             return buildFallbackResponse(sanitizedQuestion, insights, sources,
                     "Local AI service (Ollama) is unavailable; showing rule-based answer.");
         } catch (Exception ex) {
+            if (OllamaSpendingInsightsProvider.isTimeoutException(ex)) {
+                log.warn("Ollama chat request timed out after {}s; using rule-based fallback", timeoutSeconds);
+                return buildFallbackResponse(sanitizedQuestion, insights, sources,
+                        "Local AI service (Ollama) request timed out; showing rule-based answer.");
+            }
             log.warn("Ollama unavailable for finance chat ({}); using rule-based fallback", ex.getClass().getSimpleName());
             return buildFallbackResponse(sanitizedQuestion, insights, sources,
                     "Local AI service (Ollama) is unavailable; showing rule-based answer.");

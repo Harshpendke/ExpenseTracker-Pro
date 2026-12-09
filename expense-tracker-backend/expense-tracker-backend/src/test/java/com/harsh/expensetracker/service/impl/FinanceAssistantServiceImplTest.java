@@ -27,9 +27,11 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
+import java.net.http.HttpTimeoutException;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.web.client.ResourceAccessException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -290,5 +292,33 @@ class FinanceAssistantServiceImplTest {
         assertTrue(response.isFallbackUsed());
         assertTrue(response.getFallbackReason().contains("empty"));
         assertFalse(response.getAnswer().isBlank());
+    }
+
+    @Test
+    void classifiesHttpClientReadTimeoutAsTimeoutAndRecoversOnRetry() {
+        stubAliceExpenses();
+        when(chatModel.call(any(Prompt.class)))
+                .thenThrow(new ResourceAccessException("Read timed out", new HttpTimeoutException("request timed out")))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage("Food is ₹3,000.")))));
+
+        FinanceChatResponse timedOut = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("Which category consumes most of my money?")
+                        .month("2026-12")
+                        .build()
+        );
+        assertFalse(timedOut.isAiEnhanced());
+        assertTrue(timedOut.isFallbackUsed());
+        assertTrue(timedOut.getFallbackReason().contains("timed out"));
+
+        FinanceChatResponse recovered = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("Which category consumes most of my money?")
+                        .month("2026-12")
+                        .build()
+        );
+        assertTrue(recovered.isAiEnhanced());
+        assertFalse(recovered.isFallbackUsed());
+        assertEquals("Food is ₹3,000.", recovered.getAnswer());
     }
 }

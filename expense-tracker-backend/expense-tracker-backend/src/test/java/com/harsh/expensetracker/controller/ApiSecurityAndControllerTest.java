@@ -122,6 +122,26 @@ class ApiSecurityAndControllerTest {
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value("Invalid month format. Expected YYYY-MM"));
+
+        when(spendingInsightsService.getSpendingInsights(YearMonth.of(2026, 12), true))
+                .thenReturn(SpendingInsightsResponse.builder()
+                        .analysisEngine("SPRING_AI_OLLAMA")
+                        .aiEnhanced(true)
+                        .month("2026-12")
+                        .hasExpenses(true)
+                        .totalMonthlySpending(new BigDecimal("2500.00"))
+                        .potentialMonthlySavings(new BigDecimal("250.00"))
+                        .categoryAnalysis(List.of())
+                        .recommendations(List.of())
+                        .savingsOpportunities(List.of())
+                        .build());
+
+        mockMvc.perform(get("/api/insights/spending")
+                        .param("month", "2026-12")
+                        .param("refresh", "true")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.aiEnhanced").value(true));
     }
 
     @Test

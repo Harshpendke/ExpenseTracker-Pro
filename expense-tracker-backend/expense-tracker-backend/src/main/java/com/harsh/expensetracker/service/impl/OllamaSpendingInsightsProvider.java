@@ -17,15 +17,26 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -44,6 +55,8 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
 
     private static final ObjectMapper OBJECT_MAPPER = JsonMapper.builder().build();
     private static final ExecutorService AI_CALL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
+    private static final long CACHE_TTL_MILLIS = TimeUnit.MINUTES.toMillis(5);
+    private static final int MAX_CACHE_ENTRIES = 200;
 
     private static final String SYSTEM_PROMPT = """
             You are a personal finance analyst inside ExpenseTracker-Pro.
@@ -52,9 +65,10 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             1. Use ONLY the numbers, categories, percentages, and budgets present in the provided JSON summary.
             2. NEVER invent transactions, categories, or financial amounts.
             3. If historical data or budgets are missing, explicitly note that limitation rather than guessing.
-            4. Respond ONLY with a valid JSON object matching this exact schema (no markdown fences, no extra text):
+            4. Keep every field concise (1-2 short sentences; <= 18 words per actionPlan item).
+            5. Respond ONLY with a valid JSON object matching this exact schema (no markdown fences, no extra text):
             {
-              "summary": "2-3 sentence personalized spending overview referencing the actual INR totals",
+              "summary": "1-2 sentence personalized spending overview referencing the actual INR totals",
               "categoryExplanation": "1-2 sentence explanation of top categories and category shares",
               "monthlyComparisonExplanation": "1-2 sentence explanation of month-over-month change or unusual spending spikes",
               "actionPlan": [
@@ -70,6 +84,8 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
     private final boolean aiEnabled;
     private final String configuredModel;
     private final long timeoutSeconds;
+    private final ConcurrentHashMap<String, CachedNarrative> narrativeCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, InFlightNarrative> inFlightCalls = new ConcurrentHashMap<>();
 
     @Autowired
     public OllamaSpendingInsightsProvider(
@@ -108,31 +124,26 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
 
         try {
             String summaryJson = serializeAnonymizedSummary(baseline);
+            String cacheKey = buildCacheKey(input, summaryJson);
+            boolean forceRefresh = input != null && input.isForceRefresh();
+
+            if (!forceRefresh) {
+                AiSpendingNarrative cached = getCachedNarrative(cacheKey);
+                if (cached != null) {
+                    return withAiNarrative(baseline, cached);
+                }
+            } else {
+                narrativeCache.remove(cacheKey);
+            }
+
             ChatClient chatClient = builder.build();
-
-            String rawContent = executeWithTimeout(() ->
-                    chatClient.prompt()
-                            .system(SYSTEM_PROMPT)
-                            .user("Verified monthly spending summary:\n" + summaryJson)
-                            .call()
-                            .content(),
-                    timeoutSeconds
-            );
-
-            AiSpendingNarrative narrative = parseNarrative(rawContent);
+            AiSpendingNarrative narrative = fetchNarrativeCoalesced(cacheKey, chatClient, summaryJson);
             if (narrative == null) {
                 log.warn("Ollama returned an empty or unparseable spending narrative; using rule-based fallback");
                 return withFallback(baseline, "AI response was incomplete; showing rule-based analysis.");
             }
 
-            return baseline.toBuilder()
-                    .analysisEngine(ENGINE_ID)
-                    .aiEnhanced(true)
-                    .fallbackUsed(false)
-                    .model(configuredModel)
-                    .fallbackReason(null)
-                    .aiNarrative(narrative)
-                    .build();
+            return withAiNarrative(baseline, narrative);
         } catch (TimeoutException ex) {
             log.warn("Ollama spending insights timed out after {}s; using rule-based fallback", timeoutSeconds);
             return withFallback(baseline, "Local AI service (Ollama) request timed out; showing rule-based analysis.");
@@ -142,12 +153,153 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             return withFallback(baseline, "Local AI service (Ollama) request was interrupted; showing rule-based analysis.");
         } catch (ExecutionException ex) {
             Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            if (isTimeoutException(cause)) {
+                log.warn("Ollama spending insights timed out after {}s; using rule-based fallback", timeoutSeconds);
+                return withFallback(baseline, "Local AI service (Ollama) request timed out; showing rule-based analysis.");
+            }
             log.warn("Ollama unavailable for spending insights ({}); using rule-based fallback", cause.getClass().getSimpleName());
             return withFallback(baseline, "Local AI service (Ollama) is unavailable; showing rule-based analysis.");
         } catch (Exception ex) {
+            if (isTimeoutException(ex)) {
+                log.warn("Ollama spending insights timed out after {}s; using rule-based fallback", timeoutSeconds);
+                return withFallback(baseline, "Local AI service (Ollama) request timed out; showing rule-based analysis.");
+            }
             log.warn("Ollama unavailable for spending insights ({}); using rule-based fallback", ex.getClass().getSimpleName());
             return withFallback(baseline, "Local AI service (Ollama) is unavailable; showing rule-based analysis.");
         }
+    }
+
+    private SpendingInsightsResponse withAiNarrative(
+            SpendingInsightsResponse baseline,
+            AiSpendingNarrative narrative) {
+        return baseline.toBuilder()
+                .analysisEngine(ENGINE_ID)
+                .aiEnhanced(true)
+                .fallbackUsed(false)
+                .model(configuredModel)
+                .fallbackReason(null)
+                .aiNarrative(narrative)
+                .build();
+    }
+
+    private AiSpendingNarrative fetchNarrativeCoalesced(
+            String cacheKey,
+            ChatClient chatClient,
+            String summaryJson)
+            throws InterruptedException, ExecutionException, TimeoutException {
+
+        InFlightNarrative call = inFlightCalls.computeIfAbsent(
+                cacheKey,
+                key -> startInFlightCall(key, chatClient, summaryJson)
+        );
+
+        call.waiters.incrementAndGet();
+        boolean completed = false;
+        try {
+            AiSpendingNarrative narrative = call.result.get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
+            completed = true;
+            return narrative;
+        } catch (TimeoutException | InterruptedException ex) {
+            if (call.waiters.decrementAndGet() <= 0) {
+                inFlightCalls.remove(cacheKey, call);
+                Future<?> taskFuture = call.taskFuture;
+                if (taskFuture != null) {
+                    taskFuture.cancel(true);
+                }
+            }
+            throw ex;
+        } finally {
+            if (completed) {
+                call.waiters.decrementAndGet();
+            }
+        }
+    }
+
+    private InFlightNarrative startInFlightCall(
+            String cacheKey,
+            ChatClient chatClient,
+            String summaryJson) {
+
+        InFlightNarrative call = new InFlightNarrative();
+        call.taskFuture = AI_CALL_EXECUTOR.submit(() -> {
+            try {
+                String rawContent = chatClient.prompt()
+                        .system(SYSTEM_PROMPT)
+                        .user("Verified monthly spending summary:\n" + summaryJson)
+                        .call()
+                        .content();
+                AiSpendingNarrative parsed = parseNarrative(rawContent);
+                if (parsed != null) {
+                    putCachedNarrative(cacheKey, parsed);
+                }
+                call.result.complete(parsed);
+            } catch (Throwable ex) {
+                call.result.completeExceptionally(ex);
+            } finally {
+                inFlightCalls.remove(cacheKey, call);
+            }
+        });
+        return call;
+    }
+
+    private AiSpendingNarrative getCachedNarrative(String cacheKey) {
+        CachedNarrative entry = narrativeCache.get(cacheKey);
+        if (entry == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() - entry.cachedAtMillis >= CACHE_TTL_MILLIS) {
+            narrativeCache.remove(cacheKey, entry);
+            return null;
+        }
+        return entry.narrative;
+    }
+
+    private void putCachedNarrative(String cacheKey, AiSpendingNarrative narrative) {
+        if (narrativeCache.size() >= MAX_CACHE_ENTRIES) {
+            long now = System.currentTimeMillis();
+            narrativeCache.entrySet().removeIf(
+                    e -> now - e.getValue().cachedAtMillis >= CACHE_TTL_MILLIS);
+            if (narrativeCache.size() >= MAX_CACHE_ENTRIES) {
+                narrativeCache.clear();
+            }
+        }
+        narrativeCache.put(cacheKey, new CachedNarrative(narrative, System.currentTimeMillis()));
+    }
+
+    private static String buildCacheKey(SpendingAnalysisInput input, String summaryJson) {
+        String userScope = input != null && input.getUserId() != null
+                ? String.valueOf(input.getUserId())
+                : "anon";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(summaryJson.getBytes(StandardCharsets.UTF_8));
+            return userScope + ":" + HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            return userScope + ":" + summaryJson.hashCode();
+        }
+    }
+
+    static boolean isTimeoutException(Throwable throwable) {
+        Set<Throwable> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < 16 && visited.add(current); depth++) {
+            if (current instanceof TimeoutException
+                    || current instanceof HttpTimeoutException
+                    || current instanceof SocketTimeoutException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private record CachedNarrative(AiSpendingNarrative narrative, long cachedAtMillis) {
+    }
+
+    private static final class InFlightNarrative {
+        private final CompletableFuture<AiSpendingNarrative> result = new CompletableFuture<>();
+        private final AtomicInteger waiters = new AtomicInteger(0);
+        private volatile Future<?> taskFuture;
     }
 
     static String executeWithTimeout(Supplier<String> task, long timeoutSeconds)

@@ -17,9 +17,11 @@ import java.util.List;
 @Builder
 public class SpendingAnalysisInput {
 
+    private Long userId;
     private YearMonth targetMonth;
     private List<Expense> currentMonthExpenses;
     private List<Expense> previousMonthExpenses;
     private List<Expense> priorBaselineExpenses;
     private List<Budget> budgets;
+    private boolean forceRefresh;
 }

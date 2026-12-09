@@ -30,12 +30,14 @@ public class SpendingInsightsController {
 
     @GetMapping("/spending")
     public ResponseEntity<SpendingInsightsResponse> getSpendingInsights(
-            @RequestParam(required = false) String month) {
+            @RequestParam(required = false) String month,
+            @RequestParam(required = false, defaultValue = "false") boolean refresh) {
 
         YearMonth targetMonth = parseMonth(month);
-        return ResponseEntity.ok(
-                spendingInsightsService.getSpendingInsights(targetMonth)
-        );
+        SpendingInsightsResponse response = refresh
+                ? spendingInsightsService.getSpendingInsights(targetMonth, true)
+                : spendingInsightsService.getSpendingInsights(targetMonth);
+        return ResponseEntity.ok(response);
     }
 
     @PostMapping("/chat")

@@ -29,13 +29,19 @@ import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.web.client.ResourceAccessException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -364,6 +370,91 @@ class OllamaSpendingInsightsProviderTest {
         } finally {
             errorServer.stop(0);
         }
+    }
+
+    @Test
+    void coalescesConcurrentRequestsAndCachesUntilRefreshOrRecovery() throws Exception {
+        String aiJson = "{\"summary\":\"Spent ₹4,000 in December 2026.\",\"categoryExplanation\":\"Food is 75%.\",\"monthlyComparisonExplanation\":\"Up 50%.\",\"actionPlan\":[\"Trim Food.\"]}";
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+
+        when(chatModelDelegate.call(any(Prompt.class))).thenAnswer(inv -> {
+            int attempt = calls.incrementAndGet();
+            if (attempt == 1) {
+                entered.countDown();
+                assertTrue(release.await(3, TimeUnit.SECONDS));
+            }
+            return new ChatResponse(List.of(new Generation(new AssistantMessage(aiJson))));
+        });
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingAnalysisInput input = SpendingAnalysisInput.builder()
+                .userId(42L)
+                .targetMonth(targetMonth)
+                .currentMonthExpenses(sampleInput().getCurrentMonthExpenses())
+                .previousMonthExpenses(sampleInput().getPreviousMonthExpenses())
+                .priorBaselineExpenses(List.of())
+                .budgets(sampleInput().getBudgets())
+                .build();
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<SpendingInsightsResponse> f1 = pool.submit((Callable<SpendingInsightsResponse>) () -> provider.analyze(input));
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            Future<SpendingInsightsResponse> f2 = pool.submit((Callable<SpendingInsightsResponse>) () -> provider.analyze(input));
+            release.countDown();
+
+            SpendingInsightsResponse r1 = f1.get(3, TimeUnit.SECONDS);
+            SpendingInsightsResponse r2 = f2.get(3, TimeUnit.SECONDS);
+            assertTrue(r1.isAiEnhanced());
+            assertTrue(r2.isAiEnhanced());
+            assertEquals(1, calls.get(), "Concurrent identical requests must coalesce to one Ollama call");
+        }
+
+        // Subsequent non-refresh call uses cached AI narrative
+        SpendingInsightsResponse cached = provider.analyze(input);
+        assertTrue(cached.isAiEnhanced());
+        assertEquals(1, calls.get());
+
+        // Explicit refresh bypasses cached AI narrative
+        SpendingAnalysisInput refreshInput = SpendingAnalysisInput.builder()
+                .userId(42L)
+                .targetMonth(targetMonth)
+                .currentMonthExpenses(sampleInput().getCurrentMonthExpenses())
+                .previousMonthExpenses(sampleInput().getPreviousMonthExpenses())
+                .priorBaselineExpenses(List.of())
+                .budgets(sampleInput().getBudgets())
+                .forceRefresh(true)
+                .build();
+        SpendingInsightsResponse refreshed = provider.analyze(refreshInput);
+        assertTrue(refreshed.isAiEnhanced());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void doesNotCacheFallbackAndRecoversWhenOllamaReturnsAndReportsHttpTimeoutsAccurately() {
+        String aiJson = "{\"summary\":\"Recovered AI summary for ₹4,000.\",\"categoryExplanation\":\"Food 75%.\",\"monthlyComparisonExplanation\":\"Up 50%.\",\"actionPlan\":[\"Save ₹500.\"]}";
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenThrow(new ResourceAccessException("Read timed out", new HttpTimeoutException("request timed out")))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(aiJson)))));
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse first = provider.analyze(sampleInput());
+        assertFalse(first.isAiEnhanced());
+        assertTrue(first.isFallbackUsed());
+        assertTrue(first.getFallbackReason().contains("timed out"));
+
+        // Next call must NOT use cached fallback and must recover with Ollama
+        SpendingInsightsResponse recovered = provider.analyze(sampleInput());
+        assertTrue(recovered.isAiEnhanced());
+        assertFalse(recovered.isFallbackUsed());
+        assertNull(recovered.getFallbackReason());
+        assertEquals("SPRING_AI_OLLAMA", recovered.getAnalysisEngine());
+        verify(chatModelDelegate, times(2)).call(any(Prompt.class));
     }
 
     private OllamaSpendingInsightsProvider buildHttpBackedProvider(String baseUrl, long timeoutSeconds) {
