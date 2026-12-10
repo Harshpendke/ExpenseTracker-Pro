@@ -29,6 +29,10 @@ public class ExpenseServiceImpl implements ExpenseService {
         Authentication authentication =
                 SecurityContextHolder.getContext().getAuthentication();
 
+        if (authentication == null || authentication.getName() == null) {
+            throw new ResourceNotFoundException("User not found");
+        }
+
         String email = authentication.getName();
 
         return userRepository.findByEmail(email)
@@ -80,10 +84,16 @@ public class ExpenseServiceImpl implements ExpenseService {
     @Override
     @Transactional
     public ExpenseResponse createExpense(Expense expense) {
+        if (expense == null) {
+            throw new IllegalArgumentException("Expense is required");
+        }
 
         User user = getLoggedInUser();
 
         expense.setUser(user);
+        expense.setCategory(
+                BudgetCalculationSupport.normalizeCategory(expense.getCategory())
+        );
 
         Expense savedExpense =
                 expenseRepository.save(expense);
@@ -101,14 +111,19 @@ public class ExpenseServiceImpl implements ExpenseService {
     public ExpenseResponse updateExpense(
             Long id,
             Expense expense) {
+        if (expense == null) {
+            throw new IllegalArgumentException("Expense is required");
+        }
 
         Expense existing = getExpenseByIdEntity(id);
         User user = existing.getUser();
         String previousCategory = existing.getCategory();
+        String normalizedCategory =
+                BudgetCalculationSupport.normalizeCategory(expense.getCategory());
 
         existing.setTitle(expense.getTitle());
         existing.setAmount(expense.getAmount());
-        existing.setCategory(expense.getCategory());
+        existing.setCategory(normalizedCategory);
         existing.setDescription(expense.getDescription());
         existing.setDate(expense.getDate());
 
@@ -119,8 +134,11 @@ public class ExpenseServiceImpl implements ExpenseService {
                 user,
                 updatedExpense.getCategory()
         );
-        if (previousCategory != null
-                && !previousCategory.equals(updatedExpense.getCategory())) {
+        String previousKey =
+                BudgetCalculationSupport.normalizeCategoryKey(previousCategory);
+        String updatedKey =
+                BudgetCalculationSupport.normalizeCategoryKey(updatedExpense.getCategory());
+        if (!previousKey.isEmpty() && !previousKey.equals(updatedKey)) {
             notificationService.evaluateUserBudgetsForCategory(
                     user,
                     previousCategory

@@ -5,6 +5,7 @@ import com.harsh.expensetracker.dto.BudgetSummaryResponse;
 import com.harsh.expensetracker.entity.Budget;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
+import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.BudgetRepository;
 import com.harsh.expensetracker.repository.ExpenseRepository;
 import com.harsh.expensetracker.repository.UserRepository;
@@ -18,7 +19,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.List;
+import java.util.Objects;
 
 @Service
 @RequiredArgsConstructor
@@ -33,6 +37,10 @@ public class BudgetServiceImpl implements BudgetService {
 
         Authentication authentication =
                 SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || authentication.getName() == null) {
+            throw new ResourceNotFoundException("User not found");
+        }
 
         String email = authentication.getName();
 
@@ -75,7 +83,17 @@ public class BudgetServiceImpl implements BudgetService {
 
         User user = getLoggedInUser();
 
+        String normalizedCategory = validateAndNormalizeBudget(budget);
+
+        List<Budget> existingBudgets = budgetRepository
+                .findByUserAndNormalizedCategory(user, normalizedCategory);
+        if (!existingBudgets.isEmpty()) {
+            throw new UserAlreadyExistsException(
+                    "Budget already exists for category: " + normalizedCategory);
+        }
+
         budget.setUser(user);
+        budget.setCategory(normalizedCategory);
 
         Budget savedBudget =
                 budgetRepository.save(budget);
@@ -93,8 +111,19 @@ public class BudgetServiceImpl implements BudgetService {
 
         Budget existing = getBudgetEntityById(id);
 
+        String normalizedCategory = validateAndNormalizeBudget(budget);
+
+        List<Budget> matchingBudgets = budgetRepository
+                .findByUserAndNormalizedCategory(existing.getUser(), normalizedCategory);
+        boolean duplicateExists = matchingBudgets.stream()
+                .anyMatch(match -> !Objects.equals(match.getId(), existing.getId()));
+        if (duplicateExists) {
+            throw new UserAlreadyExistsException(
+                    "Budget already exists for category: " + normalizedCategory);
+        }
+
         existing.setAmount(budget.getAmount());
-        existing.setCategory(budget.getCategory());
+        existing.setCategory(normalizedCategory);
 
         Budget updatedBudget =
                 budgetRepository.save(existing);
@@ -119,53 +148,66 @@ public class BudgetServiceImpl implements BudgetService {
 
         User user = getLoggedInUser();
 
-        BigDecimal spent = expenseRepository
-                .sumAmountByUserAndCategory(
-                        user,
-                        budget.getCategory()
-                );
+        String normalizedCategory =
+                BudgetCalculationSupport.normalizeCategory(budget.getCategory());
+
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        BigDecimal spent = normalizedCategory == null
+                ? BigDecimal.ZERO
+                : expenseRepository
+                        .sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                                user,
+                                normalizedCategory,
+                                monthStart,
+                                monthEnd
+                        );
+
+        BigDecimal safeSpent = (spent == null ? BigDecimal.ZERO : spent)
+                .setScale(2, RoundingMode.HALF_UP);
+
+        BigDecimal budgetAmount = budget.getAmount() == null
+                ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                : budget.getAmount().setScale(2, RoundingMode.HALF_UP);
 
         BigDecimal remaining =
-                budget.getAmount().subtract(spent);
+                budgetAmount.subtract(safeSpent).setScale(2, RoundingMode.HALF_UP);
 
-        BigDecimal percentageUsed = spent
-                .divide(
-                        budget.getAmount(),
-                        4,
-                        RoundingMode.HALF_UP
-                )
-                .multiply(BigDecimal.valueOf(100));
+        BigDecimal percentageUsed =
+                BudgetCalculationSupport.calculatePercentageUsed(
+                        safeSpent,
+                        budgetAmount
+                );
 
-        String status;
-
-        if (percentageUsed.compareTo(
-                BigDecimal.valueOf(100)) >= 0) {
-
-            status = "EXCEEDED";
-
-        } else if (percentageUsed.compareTo(
-                BigDecimal.valueOf(80)) >= 0) {
-
-            status = "WARNING";
-
-        } else {
-
-            status = "WITHIN_BUDGET";
-        }
+        String status =
+                BudgetCalculationSupport.resolveStatus(percentageUsed);
 
         return BudgetSummaryResponse.builder()
-                .category(budget.getCategory())
-                .budget(budget.getAmount())
-                .spent(spent)
+                .category(normalizedCategory != null ? normalizedCategory : budget.getCategory())
+                .budget(budgetAmount)
+                .spent(safeSpent)
                 .remaining(remaining)
-                .percentageUsed(
-                        percentageUsed.setScale(
-                                2,
-                                RoundingMode.HALF_UP
-                        )
-                )
+                .percentageUsed(percentageUsed)
                 .status(status)
                 .build();
+    }
+
+    private String validateAndNormalizeBudget(Budget budget) {
+        if (budget == null) {
+            throw new IllegalArgumentException("Budget is required");
+        }
+        String normalizedCategory =
+                BudgetCalculationSupport.normalizeCategory(budget.getCategory());
+        if (normalizedCategory == null) {
+            throw new IllegalArgumentException("Category is required");
+        }
+        if (budget.getAmount() == null
+                || budget.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Budget amount must be greater than zero");
+        }
+        return normalizedCategory;
     }
 
     private Budget getBudgetEntityById(Long id) {

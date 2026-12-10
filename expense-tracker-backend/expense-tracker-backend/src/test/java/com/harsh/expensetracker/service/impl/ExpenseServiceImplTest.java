@@ -24,8 +24,10 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -162,5 +164,53 @@ class ExpenseServiceImplTest {
 
         assertThrows(ResourceNotFoundException.class, () -> expenseService.getExpenseById(12L));
         assertThrows(ResourceNotFoundException.class, () -> expenseService.deleteExpense(12L));
+    }
+
+    @Test
+    void normalizesCategoryOnCreateAndUpdateAndAvoidsRedundantCaseOnlyReevaluation() {
+        Expense input = Expense.builder()
+                .title("Coffee")
+                .amount(new BigDecimal("150.00"))
+                .category("  Food  ")
+                .date(LocalDate.now())
+                .build();
+        when(expenseRepository.save(any(Expense.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        ExpenseResponse created = expenseService.createExpense(input);
+        assertEquals("Food", created.getCategory());
+        verify(notificationService).evaluateUserBudgetsForCategory(user, "Food");
+
+        Expense existing = Expense.builder()
+                .id(55L)
+                .user(user)
+                .title("Coffee")
+                .amount(new BigDecimal("150.00"))
+                .category("Food")
+                .date(LocalDate.now())
+                .build();
+        when(expenseRepository.findById(55L)).thenReturn(Optional.of(existing));
+
+        Expense caseOnlyUpdate = Expense.builder()
+                .title("Coffee")
+                .amount(new BigDecimal("200.00"))
+                .category(" food ")
+                .date(LocalDate.now())
+                .build();
+        ExpenseResponse updatedSameCategory = expenseService.updateExpense(55L, caseOnlyUpdate);
+        assertEquals("food", updatedSameCategory.getCategory());
+        verify(notificationService, times(1)).evaluateUserBudgetsForCategory(user, "food");
+
+        Expense blankUpdate = Expense.builder()
+                .title("Coffee")
+                .amount(new BigDecimal("200.00"))
+                .category("   ")
+                .date(LocalDate.now())
+                .build();
+        ExpenseResponse updatedBlank = expenseService.updateExpense(55L, blankUpdate);
+        assertNull(updatedBlank.getCategory());
+        verify(notificationService).evaluateUserBudgetsForCategory(user, null);
+        verify(notificationService, times(2)).evaluateUserBudgetsForCategory(user, "food");
+
+        assertThrows(IllegalArgumentException.class, () -> expenseService.createExpense(null));
     }
 }

@@ -24,6 +24,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Optional;
@@ -93,12 +94,17 @@ class NotificationServiceImplTest {
 
     @Test
     void generatesWarningNotificationAt80Percent() {
-        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        when(budgetRepository.findByUserAndNormalizedCategory(alice, "Food"))
                 .thenReturn(List.of(foodBudget));
-        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd))
                 .thenReturn(new BigDecimal("4000.00"));
         when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
-                alice, 10L, NotificationType.WARNING, YearMonth.now().toString()))
+                alice, 10L, NotificationType.WARNING, currentMonth.toString()))
                 .thenReturn(false);
 
         notificationService.evaluateUserBudgetsForCategory(alice, "Food");
@@ -116,12 +122,17 @@ class NotificationServiceImplTest {
 
     @Test
     void generatesExceededNotificationAt100Percent() {
-        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        when(budgetRepository.findByUserAndNormalizedCategory(alice, "Food"))
                 .thenReturn(List.of(foodBudget));
-        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd))
                 .thenReturn(new BigDecimal("5000.00"));
         when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
-                alice, 10L, NotificationType.EXCEEDED, YearMonth.now().toString()))
+                alice, 10L, NotificationType.EXCEEDED, currentMonth.toString()))
                 .thenReturn(false);
 
         notificationService.evaluateUserBudgetsForCategory(alice, "Food");
@@ -137,15 +148,69 @@ class NotificationServiceImplTest {
 
     @Test
     void preventsDuplicateNotificationForSameBudgetThresholdAndPeriod() {
-        when(budgetRepository.findByUserAndCategory(alice, "Food"))
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        when(budgetRepository.findByUserAndNormalizedCategory(alice, "Food"))
                 .thenReturn(List.of(foodBudget));
-        when(expenseRepository.sumAmountByUserAndCategory(alice, "Food"))
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd))
                 .thenReturn(new BigDecimal("4200.00"));
         when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
-                alice, 10L, NotificationType.WARNING, YearMonth.now().toString()))
+                alice, 10L, NotificationType.WARNING, currentMonth.toString()))
                 .thenReturn(true);
 
         notificationService.evaluateUserBudgetsForCategory(alice, "Food");
+
+        verify(notificationRepository, never()).save(any());
+    }
+
+    @Test
+    void matchesBudgetsCaseAndWhitespaceInsensitivelyAndFormatsRoundedPercentConsistently() {
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        when(budgetRepository.findByUserAndNormalizedCategory(alice, "food"))
+                .thenReturn(List.of(foodBudget));
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd))
+                .thenReturn(new BigDecimal("4999.70"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.WARNING, currentMonth.toString()))
+                .thenReturn(false);
+
+        notificationService.evaluateUserBudgetsForCategory(alice, "  food  ");
+
+        ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository).save(captor.capture());
+
+        Notification saved = captor.getValue();
+        assertEquals(NotificationType.WARNING, saved.getType());
+        assertTrue(saved.getMessage().contains("99.99%"), saved.getMessage());
+    }
+
+    @Test
+    void ignoresNullZeroSpentOrInvalidBudgetSafely() {
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        notificationService.evaluateBudget(null);
+        notificationService.evaluateBudget(Budget.builder()
+                .id(10L).user(alice).category("Food").amount(BigDecimal.ZERO).build());
+        notificationService.evaluateBudget(Budget.builder()
+                .id(10L).user(alice).category("   ").amount(new BigDecimal("1000.00")).build());
+        notificationService.evaluateUserBudgetsForCategory(alice, "   ");
+
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd)).thenReturn(null);
+        notificationService.evaluateBudget(foodBudget);
+
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", monthStart, monthEnd)).thenReturn(BigDecimal.ZERO);
+        notificationService.evaluateBudget(foodBudget);
 
         verify(notificationRepository, never()).save(any());
     }

@@ -95,7 +95,7 @@ class FullStackModuleIntegrationTest {
                                 prevDate)))
                 .andExpect(status().isCreated());
 
-        // Current month Food expense = 2000 (total Food = 4000 -> 80% budget warning)
+        // Current month Food expense = 2000 (previous month 2000 must NOT count toward monthly budget)
         MvcResult currFoodRes = mockMvc.perform(post("/api/expenses")
                         .header("Authorization", "Bearer " + alice.token())
                         .contentType(MediaType.APPLICATION_JSON)
@@ -106,10 +106,34 @@ class FullStackModuleIntegrationTest {
                 .andReturn();
         long currFoodId = objectMapper.readTree(currFoodRes.getResponse().getContentAsString()).get("id").asLong();
 
+        mockMvc.perform(get("/api/budgets/" + budgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(2000.00))
+                .andExpect(jsonPath("$.status").value("WITHIN_BUDGET"))
+                .andExpect(jsonPath("$.percentageUsed").value(40.00));
+
+        mockMvc.perform(get("/api/notifications/unread-count")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.unreadCount").value(0));
+
+        // Add current-month " food " (case/whitespace variant) = 2000 -> total current Food = 4000 (80% WARNING)
+        MvcResult currSnacksRes = mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Curr Snacks\",\"amount\":2000.00,\"category\":\" food \",\"date\":\"%s\"}",
+                                currDate)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long currSnacksId = objectMapper.readTree(currSnacksRes.getResponse().getContentAsString()).get("id").asLong();
+
         // Budget summary check (80% WARNING)
         mockMvc.perform(get("/api/budgets/" + budgetId + "/summary")
                         .header("Authorization", "Bearer " + alice.token()))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(4000.00))
                 .andExpect(jsonPath("$.status").value("WARNING"))
                 .andExpect(jsonPath("$.percentageUsed").value(80.00));
 
@@ -136,7 +160,12 @@ class FullStackModuleIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.read").value(true));
 
-        // Update current Food expense to 3500 -> +75% vs prev month (2000) & total 5500 (>100% budget)
+        // Remove temporary Curr Snacks so updating Curr Food to 3500 sets current Food = 3500
+        mockMvc.perform(delete("/api/expenses/" + currSnacksId)
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isNoContent());
+
+        // Update current Food expense to 3500 -> +75% vs prev month (2000)
         mockMvc.perform(put("/api/expenses/" + currFoodId)
                         .header("Authorization", "Bearer " + alice.token())
                         .contentType(MediaType.APPLICATION_JSON)
@@ -308,6 +337,166 @@ class FullStackModuleIntegrationTest {
                         .header("Authorization", "Bearer " + creator.token()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isEmpty());
+    }
+
+    @Test
+    void budgetMonthlyBoundariesCaseInsensitivityDuplicatePreventionAndRounding() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession alice = registerAndLogin("Budget Audit", "budget.audit." + suffix + "@example.com", "Pass123!");
+
+        // Create Food budget = 5000.00 (trimmed on save)
+        MvcResult foodBudgetRes = mockMvc.perform(post("/api/budgets")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"  Food  \",\"amount\":5000.00}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.category").value("Food"))
+                .andReturn();
+        long foodBudgetId = objectMapper.readTree(foodBudgetRes.getResponse().getContentAsString()).get("id").asLong();
+
+        // Duplicate budgets (case/whitespace variants) are rejected with 409 Conflict
+        mockMvc.perform(post("/api/budgets")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\" food \",\"amount\":3000.00}"))
+                .andExpect(status().isConflict());
+
+        // Create Travel budget, then verify updating Travel -> FOOD is rejected, while updating Food itself works
+        MvcResult travelBudgetRes = mockMvc.perform(post("/api/budgets")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"Travel\",\"amount\":2000.00}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long travelBudgetId = objectMapper.readTree(travelBudgetRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(put("/api/budgets/" + travelBudgetId)
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"FOOD\",\"amount\":2500.00}"))
+                .andExpect(status().isConflict());
+
+        mockMvc.perform(put("/api/budgets/" + foodBudgetId)
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"  Food \",\"amount\":5000.00}"))
+                .andExpect(status().isOk());
+
+        // Month boundaries: last day of previous month & first day of next month must be excluded
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate prevMonthEnd = currentMonth.minusMonths(1).atEndOfMonth();
+        LocalDate currMonthStart = currentMonth.atDay(1);
+        LocalDate currMonthEnd = currentMonth.atEndOfMonth();
+        LocalDate nextMonthStart = currentMonth.plusMonths(1).atDay(1);
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Prev End\",\"amount\":6000.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                prevMonthEnd)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Next Start\",\"amount\":6000.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                nextMonthStart)))
+                .andExpect(status().isCreated());
+
+        // Current month boundary expenses with mixed case & whitespace totaling 3999.70 -> 79.99% WITHIN_BUDGET
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Start Month\",\"amount\":2000.00,\"category\":\" food \",\"date\":\"%s\"}",
+                                currMonthStart)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"End Month\",\"amount\":1999.70,\"category\":\"FOOD\",\"date\":\"%s\"}",
+                                currMonthEnd)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/budgets/" + foodBudgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(3999.70))
+                .andExpect(jsonPath("$.percentageUsed").value(79.99))
+                .andExpect(jsonPath("$.status").value("WITHIN_BUDGET"));
+
+        mockMvc.perform(get("/api/notifications/unread-count")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.unreadCount").value(0));
+
+        // +0.05 -> 3999.75 / 5000 = 80.00% WARNING & 1 WARNING notification
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Tipping Point\",\"amount\":0.05,\"category\":\"FoOd\",\"date\":\"%s\"}",
+                                currMonthStart)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/budgets/" + foodBudgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(3999.75))
+                .andExpect(jsonPath("$.percentageUsed").value(80.00))
+                .andExpect(jsonPath("$.status").value("WARNING"));
+
+        mockMvc.perform(get("/api/notifications")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].type").value("WARNING"))
+                .andExpect(jsonPath("$[0].message").value(org.hamcrest.Matchers.containsString("80%")));
+
+        // +999.95 -> 4999.70 / 5000 = 99.99% WARNING (still not EXCEEDED)
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Near Limit\",\"amount\":999.95,\"category\":\"food\",\"date\":\"%s\"}",
+                                currMonthEnd)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/budgets/" + foodBudgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.percentageUsed").value(99.99))
+                .andExpect(jsonPath("$.status").value("WARNING"));
+
+        mockMvc.perform(get("/api/notifications")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1));
+
+        // +0.05 -> 4999.75 / 5000 = 100.00% EXCEEDED & EXCEEDED notification
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + alice.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Over Tip\",\"amount\":0.05,\"category\":\"Food\",\"date\":\"%s\"}",
+                                currMonthEnd)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/budgets/" + foodBudgetId + "/summary")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(4999.75))
+                .andExpect(jsonPath("$.percentageUsed").value(100.00))
+                .andExpect(jsonPath("$.status").value("EXCEEDED"));
+
+        mockMvc.perform(get("/api/notifications")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2));
     }
 
     private record AuthSession(long userId, String token) {

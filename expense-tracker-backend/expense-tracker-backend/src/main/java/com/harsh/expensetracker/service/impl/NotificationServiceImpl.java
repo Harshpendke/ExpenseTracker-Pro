@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.NumberFormat;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.util.List;
@@ -31,9 +32,6 @@ import java.util.Locale;
 @RequiredArgsConstructor
 public class NotificationServiceImpl implements NotificationService {
 
-    private static final BigDecimal WARNING_THRESHOLD = BigDecimal.valueOf(80);
-    private static final BigDecimal EXCEEDED_THRESHOLD = BigDecimal.valueOf(100);
-
     private final NotificationRepository notificationRepository;
     private final BudgetRepository budgetRepository;
     private final ExpenseRepository expenseRepository;
@@ -42,6 +40,10 @@ public class NotificationServiceImpl implements NotificationService {
     private User getLoggedInUser() {
         Authentication authentication =
                 SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || authentication.getName() == null) {
+            throw new ResourceNotFoundException("User not found");
+        }
 
         String email = authentication.getName();
 
@@ -134,12 +136,17 @@ public class NotificationServiceImpl implements NotificationService {
     @Override
     @Transactional
     public void evaluateUserBudgetsForCategory(User user, String category) {
-        if (user == null || category == null || category.isBlank()) {
+        String normalizedCategory =
+                BudgetCalculationSupport.normalizeCategory(category);
+        if (user == null || normalizedCategory == null) {
             return;
         }
 
         List<Budget> matchingBudgets =
-                budgetRepository.findByUserAndCategory(user, category);
+                budgetRepository.findByUserAndNormalizedCategory(
+                        user,
+                        normalizedCategory
+                );
 
         for (Budget budget : matchingBudgets) {
             evaluateBudget(budget);
@@ -157,23 +164,41 @@ public class NotificationServiceImpl implements NotificationService {
             return;
         }
 
-        BigDecimal spent = expenseRepository.sumAmountByUserAndCategory(
-                budget.getUser(),
-                budget.getCategory()
-        );
-
-        if (spent == null) {
-            spent = BigDecimal.ZERO;
+        String normalizedCategory =
+                BudgetCalculationSupport.normalizeCategory(budget.getCategory());
+        if (normalizedCategory == null) {
+            return;
         }
 
-        BigDecimal percentageUsed = spent
-                .divide(budget.getAmount(), 4, RoundingMode.HALF_UP)
-                .multiply(BigDecimal.valueOf(100));
+        YearMonth currentMonth = YearMonth.now();
+        LocalDate monthStart = currentMonth.atDay(1);
+        LocalDate monthEnd = currentMonth.atEndOfMonth();
+
+        BigDecimal spent = expenseRepository
+                .sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                        budget.getUser(),
+                        normalizedCategory,
+                        monthStart,
+                        monthEnd
+                );
+
+        BigDecimal safeSpent = (spent == null ? BigDecimal.ZERO : spent)
+                .setScale(2, RoundingMode.HALF_UP);
+
+        if (safeSpent.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+
+        BigDecimal percentageUsed =
+                BudgetCalculationSupport.calculatePercentageUsed(
+                        safeSpent,
+                        budget.getAmount()
+                );
 
         NotificationType targetType = null;
-        if (percentageUsed.compareTo(EXCEEDED_THRESHOLD) >= 0) {
+        if (percentageUsed.compareTo(BudgetCalculationSupport.EXCEEDED_THRESHOLD) >= 0) {
             targetType = NotificationType.EXCEEDED;
-        } else if (percentageUsed.compareTo(WARNING_THRESHOLD) >= 0) {
+        } else if (percentageUsed.compareTo(BudgetCalculationSupport.WARNING_THRESHOLD) >= 0) {
             targetType = NotificationType.WARNING;
         }
 
@@ -181,7 +206,7 @@ public class NotificationServiceImpl implements NotificationService {
             return;
         }
 
-        String period = YearMonth.now().toString();
+        String period = currentMonth.toString();
         boolean alreadyExists = notificationRepository
                 .existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
                         budget.getUser(),
@@ -194,28 +219,26 @@ public class NotificationServiceImpl implements NotificationService {
             return;
         }
 
-        String formattedPct = percentageUsed
-                .setScale(0, RoundingMode.HALF_UP)
-                .toPlainString();
-        String spentText = formatInr(spent);
+        String formattedPct = BudgetCalculationSupport.formatPercent(percentageUsed);
+        String spentText = formatInr(safeSpent);
         String limitText = formatInr(budget.getAmount());
 
         String title;
         String message;
         if (targetType == NotificationType.EXCEEDED) {
-            title = "Budget Exceeded: " + budget.getCategory();
+            title = "Budget Exceeded: " + normalizedCategory;
             message = String.format(
                     "Spending for %s reached %s%% (%s of %s).",
-                    budget.getCategory(),
+                    normalizedCategory,
                     formattedPct,
                     spentText,
                     limitText
             );
         } else {
-            title = "Budget Warning: " + budget.getCategory();
+            title = "Budget Warning: " + normalizedCategory;
             message = String.format(
                     "Spending for %s reached %s%% (%s of %s).",
-                    budget.getCategory(),
+                    normalizedCategory,
                     formattedPct,
                     spentText,
                     limitText
@@ -225,7 +248,7 @@ public class NotificationServiceImpl implements NotificationService {
         Notification notification = Notification.builder()
                 .user(budget.getUser())
                 .budgetId(budget.getId())
-                .category(budget.getCategory())
+                .category(normalizedCategory)
                 .title(title)
                 .message(message)
                 .type(targetType)
