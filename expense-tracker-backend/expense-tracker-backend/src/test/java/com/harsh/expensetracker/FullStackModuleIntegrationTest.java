@@ -499,6 +499,143 @@ class FullStackModuleIntegrationTest {
                 .andExpect(jsonPath("$.length()").value(2));
     }
 
+    @Test
+    void groupExpenseDeletionGuardsAndAddSplitAllocationLimits() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession creator = registerAndLogin("Creator Guard", "creator.guard." + suffix + "@example.com", "Pass123!");
+        AuthSession payer = registerAndLogin("Payer Guard", "payer.guard." + suffix + "@example.com", "Pass123!");
+        AuthSession bystander = registerAndLogin("Bystander Guard", "bystander.guard." + suffix + "@example.com", "Pass123!");
+
+        MvcResult groupRes = mockMvc.perform(post("/api/groups")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Audit Guard Trip\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long groupId = objectMapper.readTree(groupRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(post("/api/groups/" + groupId + "/members")
+                        .param("email", "payer.guard." + suffix + "@example.com")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+        mockMvc.perform(post("/api/groups/" + groupId + "/members")
+                        .param("email", "bystander.guard." + suffix + "@example.com")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+
+        // Expense 1 (1000.00 paid by creator): test addSplit limits and pending-payment rejection on delete
+        MvcResult exp1Res = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Hotel\",\"amount\":1000.00,\"category\":\"Stay\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expense1Id = objectMapper.readTree(exp1Res.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format("{\"userId\":%d,\"shareAmount\":400.00}", creator.userId())))
+                .andExpect(status().isCreated());
+
+        // Adding 700.00 exceeds remaining 600.00
+        mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format("{\"userId\":%d,\"shareAmount\":700.00}", payer.userId())))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("600.00")));
+
+        // Adding exact remaining 600.00 succeeds
+        MvcResult payerSplitRes = mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format("{\"userId\":%d,\"shareAmount\":600.00}", payer.userId())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long payerSplitId = objectMapper.readTree(payerSplitRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits/" + payerSplitId + "/payment-requests")
+                        .header("Authorization", "Bearer " + payer.token()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+
+        // Bystander member cannot delete the expense
+        mockMvc.perform(delete("/api/groups/" + groupId + "/expenses/" + expense1Id)
+                        .header("Authorization", "Bearer " + bystander.token()))
+                .andExpect(status().isForbidden());
+
+        // Creator deletes expense1; pending payment is rejected
+        mockMvc.perform(delete("/api/groups/" + groupId + "/expenses/" + expense1Id)
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/groups/" + groupId + "/payments")
+                        .header("Authorization", "Bearer " + payer.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].status").value("REJECTED"));
+
+        // Expense 2 (500.00 paid by payer): payer can delete when unpaid, blocked once confirmed
+        MvcResult exp2Res = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + payer.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Dinner\",\"amount\":500.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expense2Id = objectMapper.readTree(exp2Res.getResponse().getContentAsString()).get("id").asLong();
+
+        MvcResult exp2SplitsRes = mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expense2Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":300.00},{\"userId\":%d,\"shareAmount\":200.00}]}",
+                                creator.userId(), payer.userId())))
+                .andExpect(status().isOk())
+                .andReturn();
+        long creatorSplitId = -1;
+        for (JsonNode s : objectMapper.readTree(exp2SplitsRes.getResponse().getContentAsString())) {
+            if (s.get("user").get("id").asLong() == creator.userId()) {
+                creatorSplitId = s.get("id").asLong();
+            }
+        }
+        assertTrue(creatorSplitId > 0);
+
+        MvcResult payReq2 = mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense2Id + "/splits/" + creatorSplitId + "/payment-requests")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long payment2Id = objectMapper.readTree(payReq2.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(post("/api/groups/" + groupId + "/payments/" + payment2Id + "/confirm")
+                        .header("Authorization", "Bearer " + payer.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRMED"));
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/expenses/" + expense2Id)
+                        .header("Authorization", "Bearer " + payer.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("Cannot delete a shared expense with confirmed or paid shares")));
+
+        // Expense 3 (200.00 paid by payer): payer (not group creator) can delete an eligible expense
+        MvcResult exp3Res = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + payer.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Snacks\",\"amount\":200.00,\"category\":\"Food\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expense3Id = objectMapper.readTree(exp3Res.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/expenses/" + expense3Id)
+                        .header("Authorization", "Bearer " + payer.token()))
+                .andExpect(status().isNoContent());
+    }
+
     private record AuthSession(long userId, String token) {
     }
 }

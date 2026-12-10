@@ -22,11 +22,23 @@ public interface SplitPaymentRepository extends JpaRepository<SplitPayment, Long
             GroupExpenseSplit split,
             PaymentStatus status);
 
-    @Modifying(flushAutomatically = true)
+    boolean existsByExpenseRefAndStatus(
+            Long expenseRef,
+            PaymentStatus status);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update SplitPayment p set p.status = :rejectedStatus, p.pendingSplitId = null " +
+            "where p.expenseRef = :expenseId and p.status = :pendingStatus")
+    void rejectPendingForExpense(
+            @Param("expenseId") Long expenseId,
+            @Param("pendingStatus") PaymentStatus pendingStatus,
+            @Param("rejectedStatus") PaymentStatus rejectedStatus);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update SplitPayment p set p.split = null where p.expenseRef = :expenseId")
     void detachSplitsForExpense(@Param("expenseId") Long expenseId);
 
-    @Modifying(flushAutomatically = true)
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update SplitPayment p set p.expense = null where p.expenseRef = :expenseId")
     void detachExpense(@Param("expenseId") Long expenseId);
 

@@ -3,7 +3,10 @@ package com.harsh.expensetracker.service.impl;
 import com.harsh.expensetracker.dto.GroupExpenseResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
+import com.harsh.expensetracker.entity.PaymentStatus;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
+import com.harsh.expensetracker.exception.AccessDeniedException;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
@@ -168,6 +171,34 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
                                 new ResourceNotFoundException(
                                         "Group expense not found"));
 
+        boolean isCreator =
+                group.getCreatedBy().getId().equals(user.getId());
+        boolean isPayer =
+                expense.getPaidBy().getId().equals(user.getId());
+
+        if (!isCreator && !isPayer) {
+            throw new AccessDeniedException(
+                    "Only the group creator or expense payer can delete this shared expense");
+        }
+
+        boolean hasConfirmedPayments =
+                splitPaymentRepository.existsByExpenseRefAndStatus(
+                        expense.getId(),
+                        PaymentStatus.CONFIRMED);
+        boolean hasPaidSplits =
+                groupExpenseSplitRepository.existsByGroupExpenseAndPaymentStatus(
+                        expense,
+                        SplitPaymentStatus.PAID);
+
+        if (hasConfirmedPayments || hasPaidSplits) {
+            throw new IllegalArgumentException(
+                    "Cannot delete a shared expense with confirmed or paid shares");
+        }
+
+        splitPaymentRepository.rejectPendingForExpense(
+                expense.getId(),
+                PaymentStatus.PENDING,
+                PaymentStatus.REJECTED);
         splitPaymentRepository.detachSplitsForExpense(expense.getId());
         splitPaymentRepository.detachExpense(expense.getId());
         groupExpenseSplitRepository.deleteByGroupExpense(expense);

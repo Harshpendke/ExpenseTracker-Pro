@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 @Service
 @RequiredArgsConstructor
@@ -228,17 +229,37 @@ public class GroupExpenseSplitServiceImpl
 
         BigDecimal exactAmount = money(shareAmount);
 
-        boolean alreadyExists =
-                splitRepository.findByGroupExpense(expense)
-                        .stream()
-                        .anyMatch(split ->
-                                split.getUser()
-                                        .getId()
-                                        .equals(splitUser.getId()));
+        List<GroupExpenseSplit> existingSplits =
+                splitRepository.findByGroupExpense(expense);
+
+        boolean alreadyExists = existingSplits.stream()
+                .anyMatch(split ->
+                        split.getUser()
+                                .getId()
+                                .equals(splitUser.getId()));
 
         if (alreadyExists) {
             throw new IllegalArgumentException(
                     "User already has a split for this expense");
+        }
+
+        BigDecimal allocated = existingSplits.stream()
+                .map(GroupExpenseSplit::getShareAmount)
+                .filter(Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+
+        BigDecimal expenseTotal = expense.getAmount()
+                .setScale(2, RoundingMode.HALF_UP);
+
+        if (allocated.add(exactAmount).compareTo(expenseTotal) > 0) {
+            BigDecimal remaining = expenseTotal
+                    .subtract(allocated)
+                    .max(BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
+            throw new IllegalArgumentException(
+                    "Share exceeds remaining unallocated amount of "
+                            + remaining.toPlainString());
         }
 
         GroupExpenseSplit newSplit =

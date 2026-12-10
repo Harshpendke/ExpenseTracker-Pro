@@ -8,6 +8,7 @@ import com.harsh.expensetracker.entity.Role;
 import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.AccessDeniedException;
+import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
 import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
@@ -165,5 +166,64 @@ class GroupExpenseSplitServiceImplTest {
                         share(1L, "500.00"),
                         share(2L, "500.00")
                 )));
+    }
+
+    @Test
+    void addSplitAcceptsWithinOrEqualRemainingAndRejectsExceedingAmount() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+
+        GroupExpenseSplit existingCreatorSplit = GroupExpenseSplit.builder()
+                .id(30L)
+                .groupExpense(expense)
+                .user(creator)
+                .shareAmount(new BigDecimal("400.00"))
+                .paymentStatus(SplitPaymentStatus.UNPAID)
+                .build();
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(existingCreatorSplit));
+        when(splitRepository.save(any(GroupExpenseSplit.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // Exceeds remaining 600.00
+        IllegalArgumentException exceedEx = assertThrows(IllegalArgumentException.class,
+                () -> splitService.addSplit(10L, 20L, 2L, new BigDecimal("600.01")));
+        assertTrue(exceedEx.getMessage().contains("600.00"), exceedEx.getMessage());
+        verify(splitRepository, never()).save(any());
+
+        // Within remaining 600.00
+        GroupExpenseSplit within = splitService.addSplit(10L, 20L, 2L, new BigDecimal("500.00"));
+        assertEquals(new BigDecimal("500.00"), within.getShareAmount());
+
+        // Exactly equal to remaining 600.00
+        GroupExpenseSplit exact = splitService.addSplit(10L, 20L, 2L, new BigDecimal("600.00"));
+        assertEquals(new BigDecimal("600.00"), exact.getShareAmount());
+        verify(splitRepository, times(2)).save(any(GroupExpenseSplit.class));
+    }
+
+    @Test
+    void addSplitPreservesValidationForNegativeScaleDuplicateAndNonMember() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> splitService.addSplit(10L, 20L, 2L, new BigDecimal("-10.00")));
+        assertThrows(IllegalArgumentException.class,
+                () -> splitService.addSplit(10L, 20L, 2L, new BigDecimal("10.123")));
+
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(
+                GroupExpenseSplit.builder().id(31L).groupExpense(expense).user(member)
+                        .shareAmount(new BigDecimal("500.00")).build()
+        ));
+        assertThrows(IllegalArgumentException.class,
+                () -> splitService.addSplit(10L, 20L, 2L, new BigDecimal("100.00")));
+
+        User outsider = User.builder().id(99L).fullName("Outsider").email("out@example.com").role(Role.USER).build();
+        when(userRepository.findById(99L)).thenReturn(Optional.of(outsider));
+        when(memberRepository.existsByGroupAndUser(group, outsider)).thenReturn(false);
+        assertThrows(ResourceNotFoundException.class,
+                () -> splitService.addSplit(10L, 20L, 99L, new BigDecimal("100.00")));
     }
 }
