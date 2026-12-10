@@ -1,8 +1,6 @@
 package com.harsh.expensetracker.service.impl;
 
 import com.harsh.expensetracker.dto.SpendingInsightsResponse;
-import com.harsh.expensetracker.entity.Budget;
-import com.harsh.expensetracker.entity.Expense;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.BudgetRepository;
@@ -17,10 +15,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDate;
 import java.time.YearMonth;
-import java.util.ArrayList;
-import java.util.List;
 
 @Service
 @RequiredArgsConstructor
@@ -52,49 +47,13 @@ public class SpendingInsightsServiceImpl implements SpendingInsightsService {
     @Transactional(readOnly = true)
     public SpendingInsightsResponse getSpendingInsights(YearMonth month, boolean refresh) {
         User user = getLoggedInUser();
-        YearMonth targetMonth = month != null ? month : YearMonth.now();
-        YearMonth previousMonth = targetMonth.minusMonths(1);
-
-        LocalDate windowStart = targetMonth.minusMonths(3).atDay(1);
-        LocalDate windowEnd = targetMonth.atEndOfMonth();
-
-        List<Expense> windowExpenses = expenseRepository
-                .findByUserAndDateBetweenOrderByDateDescIdDesc(
-                        user,
-                        windowStart,
-                        windowEnd
-                );
-
-        List<Expense> currentMonthExpenses = new ArrayList<>();
-        List<Expense> previousMonthExpenses = new ArrayList<>();
-        List<Expense> priorBaselineExpenses = new ArrayList<>();
-
-        for (Expense expense : windowExpenses) {
-            if (expense.getDate() == null) {
-                continue;
-            }
-            YearMonth expenseMonth = YearMonth.from(expense.getDate());
-            if (expenseMonth.equals(targetMonth)) {
-                currentMonthExpenses.add(expense);
-            } else {
-                priorBaselineExpenses.add(expense);
-                if (expenseMonth.equals(previousMonth)) {
-                    previousMonthExpenses.add(expense);
-                }
-            }
-        }
-
-        List<Budget> budgets = budgetRepository.findByUser(user);
-
-        SpendingAnalysisInput input = SpendingAnalysisInput.builder()
-                .userId(user.getId())
-                .targetMonth(targetMonth)
-                .currentMonthExpenses(currentMonthExpenses)
-                .previousMonthExpenses(previousMonthExpenses)
-                .priorBaselineExpenses(priorBaselineExpenses)
-                .budgets(budgets)
-                .forceRefresh(refresh)
-                .build();
+        SpendingAnalysisInput input = SpendingAnalysisInputLoader.load(
+                expenseRepository,
+                budgetRepository,
+                user,
+                month,
+                refresh
+        );
 
         return spendingInsightsProvider.analyze(input);
     }

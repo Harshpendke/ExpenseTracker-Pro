@@ -62,19 +62,20 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             You are a personal finance analyst inside ExpenseTracker-Pro.
             You will receive verified monthly spending metrics calculated by the backend in INR (₹).
             Rules:
-            1. Use ONLY the numbers, categories, percentages, and budgets present in the provided JSON summary.
-            2. NEVER invent transactions, categories, or financial amounts.
-            3. If historical data or budgets are missing, explicitly note that limitation rather than guessing.
-            4. Keep every field concise (1-2 short sentences; <= 18 words per actionPlan item).
-            5. Respond ONLY with a valid JSON object matching this exact schema (no markdown fences, no extra text):
+            1. Explain ONLY the verified metrics, recommendations, and savingsOpportunities present in the provided JSON summary.
+            2. NEVER invent transactions, categories, financial figures, savings targets, or new recommendations.
+            3. If savingsOpportunities is empty or potentialMonthlySavings is 0, do NOT suggest any rupee-denominated savings target or spending cut.
+            4. If historical data or budgets are missing, explicitly note that limitation rather than guessing.
+            5. Keep every field concise (1-2 short sentences; <= 18 words per actionPlan item).
+            6. Respond ONLY with a valid JSON object matching this exact schema (no markdown fences, no extra text):
             {
               "summary": "1-2 sentence personalized spending overview referencing the actual INR totals",
               "categoryExplanation": "1-2 sentence explanation of top categories and category shares",
               "monthlyComparisonExplanation": "1-2 sentence explanation of month-over-month change or unusual spending spikes",
               "actionPlan": [
-                "Practical saving or budget improvement recommendation 1",
-                "Practical saving or budget improvement recommendation 2",
-                "Practical saving or budget improvement recommendation 3"
+                "Concise explanation of a verified saving or budget action 1",
+                "Concise explanation of a verified saving or budget action 2",
+                "Concise explanation of a verified saving or budget action 3"
               ]
             }
             """;
@@ -137,13 +138,17 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
             }
 
             ChatClient chatClient = builder.build();
-            AiSpendingNarrative narrative = fetchNarrativeCoalesced(cacheKey, chatClient, summaryJson);
-            if (narrative == null) {
+            NarrativeOutcome outcome = fetchNarrativeCoalesced(cacheKey, chatClient, summaryJson, baseline);
+            if (outcome == null || outcome.narrative() == null) {
+                if (outcome != null && outcome.ungrounded()) {
+                    log.warn("Ollama spending narrative contained unsupported currency amounts; using rule-based fallback");
+                    return withFallback(baseline, "AI response contained unverified financial amounts; showing rule-based analysis.");
+                }
                 log.warn("Ollama returned an empty or unparseable spending narrative; using rule-based fallback");
                 return withFallback(baseline, "AI response was incomplete; showing rule-based analysis.");
             }
 
-            return withAiNarrative(baseline, narrative);
+            return withAiNarrative(baseline, outcome.narrative());
         } catch (TimeoutException ex) {
             log.warn("Ollama spending insights timed out after {}s; using rule-based fallback", timeoutSeconds);
             return withFallback(baseline, "Local AI service (Ollama) request timed out; showing rule-based analysis.");
@@ -182,23 +187,24 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
                 .build();
     }
 
-    private AiSpendingNarrative fetchNarrativeCoalesced(
+    private NarrativeOutcome fetchNarrativeCoalesced(
             String cacheKey,
             ChatClient chatClient,
-            String summaryJson)
+            String summaryJson,
+            SpendingInsightsResponse baseline)
             throws InterruptedException, ExecutionException, TimeoutException {
 
         InFlightNarrative call = inFlightCalls.computeIfAbsent(
                 cacheKey,
-                key -> startInFlightCall(key, chatClient, summaryJson)
+                key -> startInFlightCall(key, chatClient, summaryJson, baseline)
         );
 
         call.waiters.incrementAndGet();
         boolean completed = false;
         try {
-            AiSpendingNarrative narrative = call.result.get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
+            NarrativeOutcome outcome = call.result.get(Math.max(1L, timeoutSeconds), TimeUnit.SECONDS);
             completed = true;
-            return narrative;
+            return outcome;
         } catch (TimeoutException | InterruptedException ex) {
             if (call.waiters.decrementAndGet() <= 0) {
                 inFlightCalls.remove(cacheKey, call);
@@ -218,7 +224,8 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
     private InFlightNarrative startInFlightCall(
             String cacheKey,
             ChatClient chatClient,
-            String summaryJson) {
+            String summaryJson,
+            SpendingInsightsResponse baseline) {
 
         InFlightNarrative call = new InFlightNarrative();
         call.taskFuture = AI_CALL_EXECUTOR.submit(() -> {
@@ -229,10 +236,16 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
                         .call()
                         .content();
                 AiSpendingNarrative parsed = parseNarrative(rawContent);
-                if (parsed != null) {
-                    putCachedNarrative(cacheKey, parsed);
+                if (parsed == null) {
+                    call.result.complete(new NarrativeOutcome(null, false));
+                    return;
                 }
-                call.result.complete(parsed);
+                if (FinancialGroundingSupport.containsUnsupportedCurrencyAmount(parsed, baseline)) {
+                    call.result.complete(new NarrativeOutcome(null, true));
+                    return;
+                }
+                putCachedNarrative(cacheKey, parsed);
+                call.result.complete(new NarrativeOutcome(parsed, false));
             } catch (Throwable ex) {
                 call.result.completeExceptionally(ex);
             } finally {
@@ -296,8 +309,11 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
     private record CachedNarrative(AiSpendingNarrative narrative, long cachedAtMillis) {
     }
 
+    private record NarrativeOutcome(AiSpendingNarrative narrative, boolean ungrounded) {
+    }
+
     private static final class InFlightNarrative {
-        private final CompletableFuture<AiSpendingNarrative> result = new CompletableFuture<>();
+        private final CompletableFuture<NarrativeOutcome> result = new CompletableFuture<>();
         private final AtomicInteger waiters = new AtomicInteger(0);
         private volatile Future<?> taskFuture;
     }
@@ -341,12 +357,11 @@ public class OllamaSpendingInsightsProvider implements SpendingInsightsProvider 
         List<CategorySpendingInsight> categories = baseline.getCategoryAnalysis();
         payload.put("categories", categories == null ? List.of() : categories);
 
-        List<String> ruleSignals = baseline.getRecommendations() == null
-                ? List.of()
-                : baseline.getRecommendations().stream()
-                        .map(SpendingRecommendation::getMessage)
-                        .toList();
-        payload.put("verifiedObservations", ruleSignals);
+        List<SpendingRecommendation> recommendations = baseline.getRecommendations();
+        payload.put("recommendations", recommendations == null ? List.of() : recommendations);
+
+        List<SpendingRecommendation> savingsOpportunities = baseline.getSavingsOpportunities();
+        payload.put("savingsOpportunities", savingsOpportunities == null ? List.of() : savingsOpportunities);
 
         return OBJECT_MAPPER.writeValueAsString(payload);
     }

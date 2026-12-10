@@ -457,6 +457,152 @@ class OllamaSpendingInsightsProviderTest {
         verify(chatModelDelegate, times(2)).call(any(Prompt.class));
     }
 
+    @Test
+    void includesStructuredRecommendationsAndSavingsOpportunitiesInPromptContext() {
+        String aiJson = """
+                {
+                  "summary": "You spent ₹4000.00 in December 2026 across 2 expenses.",
+                  "categoryExplanation": "Food is 75% of spending at 85.71% of your INR 3,500 budget.",
+                  "monthlyComparisonExplanation": "Food rose 50% vs Rs. 2,000 in November.",
+                  "actionPlan": [
+                    "Trim Food increase by 500 INR to stay within your ₹3,500 limit."
+                  ]
+                }
+                """;
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(aiJson)))));
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse response = provider.analyze(sampleInput());
+
+        assertTrue(response.isAiEnhanced());
+        assertFalse(response.isFallbackUsed());
+
+        ArgumentCaptor<Prompt> promptCaptor = ArgumentCaptor.forClass(Prompt.class);
+        verify(chatModelDelegate).call(promptCaptor.capture());
+        String promptText = promptCaptor.getValue().getContents();
+        assertTrue(promptText.contains("\"recommendations\":["));
+        assertTrue(promptText.contains("\"savingsOpportunities\":["));
+        assertTrue(promptText.contains("\"type\":\"SAVING_OPPORTUNITY\""));
+        assertTrue(promptText.contains("\"title\":\"Trim Food increase\""));
+        assertTrue(promptText.contains("\"potentialMonthlySavings\":500.00"));
+        assertTrue(promptText.contains("do NOT suggest any rupee-denominated savings target"));
+    }
+
+    @Test
+    void fallsBackAndDoesNotCacheWhenOllamaInventsUnsupportedCurrencyAmount() {
+        String hallucinatedJson = """
+                {
+                  "summary": "You spent ₹4,000 in December 2026.",
+                  "categoryExplanation": "Food is 75% of spending.",
+                  "monthlyComparisonExplanation": "Spending increased by 50%.",
+                  "actionPlan": [
+                    "Cut ₹550 from Food to boost monthly savings."
+                  ]
+                }
+                """;
+        String validJson = """
+                {
+                  "summary": "You spent ₹4,000 in December 2026.",
+                  "categoryExplanation": "Food is 75% of spending.",
+                  "monthlyComparisonExplanation": "Spending increased by 50%.",
+                  "actionPlan": [
+                    "Trim Food increase by ₹500 to stay within your ₹3,500 budget."
+                  ]
+                }
+                """;
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(hallucinatedJson)))))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(validJson)))));
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse rejected = provider.analyze(sampleInput());
+        assertFalse(rejected.isAiEnhanced());
+        assertTrue(rejected.isFallbackUsed());
+        assertEquals("EXPLAINABLE_RULE_BASED", rejected.getAnalysisEngine());
+        assertNull(rejected.getAiNarrative());
+        assertTrue(rejected.getFallbackReason().contains("unverified"));
+
+        // Ungrounded narrative must not have been cached; next call with valid grounded amounts succeeds
+        SpendingInsightsResponse recovered = provider.analyze(sampleInput());
+        assertTrue(recovered.isAiEnhanced());
+        assertFalse(recovered.isFallbackUsed());
+        assertNotNull(recovered.getAiNarrative());
+        verify(chatModelDelegate, times(2)).call(any(Prompt.class));
+    }
+
+    @Test
+    void rejectsPlainTextResponseWithUnsupportedCurrencyAndRejectsInventedSavingsWhenZeroOpportunities() {
+        // 1. Non-JSON plain-text response (>= 20 chars) containing unsupported ₹550 must fall back
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(
+                        new AssistantMessage("You spent ₹4,000 in December 2026 and could cut ₹550.")))));
+
+        OllamaSpendingInsightsProvider provider = new OllamaSpendingInsightsProvider(
+                ruleBasedProvider, builderProvider, true, "llama3.2", 5L);
+
+        SpendingInsightsResponse plainTextRejected = provider.analyze(sampleInput());
+        assertFalse(plainTextRejected.isAiEnhanced());
+        assertTrue(plainTextRejected.isFallbackUsed());
+        assertNull(plainTextRejected.getAiNarrative());
+        assertTrue(plainTextRejected.getFallbackReason().contains("unverified"));
+
+        // 2. Empty savingsOpportunities / 0 potentialMonthlySavings rejects invented ₹550 target
+        SpendingAnalysisInput healthyBudgetInput = SpendingAnalysisInput.builder()
+                .targetMonth(targetMonth)
+                .currentMonthExpenses(List.of(
+                        Expense.builder()
+                                .user(user)
+                                .title("Groceries")
+                                .amount(new BigDecimal("3000.00"))
+                                .category("Food")
+                                .date(LocalDate.of(2026, 12, 5))
+                                .build()
+                ))
+                .previousMonthExpenses(List.of(
+                        Expense.builder()
+                                .user(user)
+                                .title("Prev Groceries")
+                                .amount(new BigDecimal("3000.00"))
+                                .category("Food")
+                                .date(LocalDate.of(2026, 11, 5))
+                                .build()
+                ))
+                .priorBaselineExpenses(List.of())
+                .budgets(List.of(
+                        Budget.builder()
+                                .user(user)
+                                .category("Food")
+                                .amount(new BigDecimal("6000.00"))
+                                .build()
+                ))
+                .build();
+
+        String inventedTargetJson = """
+                {
+                  "summary": "You spent ₹3,000 in December 2026.",
+                  "categoryExplanation": "Food used 50% of your ₹6,000 budget.",
+                  "monthlyComparisonExplanation": "Spending matched November at ₹3,000.",
+                  "actionPlan": [
+                    "Cut ₹550 from Food to boost your savings."
+                  ]
+                }
+                """;
+        when(chatModelDelegate.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(inventedTargetJson)))));
+
+        SpendingInsightsResponse zeroSavingsRejected = provider.analyze(healthyBudgetInput);
+        assertFalse(zeroSavingsRejected.isAiEnhanced());
+        assertTrue(zeroSavingsRejected.isFallbackUsed());
+        assertEquals(new BigDecimal("0.00"), zeroSavingsRejected.getPotentialMonthlySavings());
+        assertTrue(zeroSavingsRejected.getSavingsOpportunities().isEmpty());
+        assertTrue(zeroSavingsRejected.getFallbackReason().contains("unverified"));
+    }
+
     private OllamaSpendingInsightsProvider buildHttpBackedProvider(String baseUrl, long timeoutSeconds) {
         OllamaApi ollamaApi = OllamaApi.builder()
                 .baseUrl(baseUrl)

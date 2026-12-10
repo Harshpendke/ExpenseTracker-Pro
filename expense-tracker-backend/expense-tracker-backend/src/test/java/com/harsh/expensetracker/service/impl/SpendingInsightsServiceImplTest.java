@@ -133,4 +133,59 @@ class SpendingInsightsServiceImplTest {
         verify(expenseRepository, never()).findAll();
         verify(budgetRepository, never()).findAll();
     }
+
+    @Test
+    void sharedLoaderPreservesThreeMonthWindowBoundariesAndIgnoresNullDates() {
+        YearMonth month = YearMonth.of(2026, 12);
+
+        Expense decFirst = Expense.builder()
+                .user(alice)
+                .title("Dec Start")
+                .amount(new BigDecimal("800.00"))
+                .category("Food")
+                .date(LocalDate.of(2026, 12, 1))
+                .build();
+        Expense novEnd = Expense.builder()
+                .user(alice)
+                .title("Nov End")
+                .amount(new BigDecimal("400.00"))
+                .category("Food")
+                .date(LocalDate.of(2026, 11, 30))
+                .build();
+        Expense sepFirst = Expense.builder()
+                .user(alice)
+                .title("Sep Start")
+                .amount(new BigDecimal("900.00"))
+                .category("Travel")
+                .date(LocalDate.of(2026, 9, 1))
+                .build();
+        Expense nullDateExpense = Expense.builder()
+                .user(alice)
+                .title("Corrupt")
+                .amount(new BigDecimal("500.00"))
+                .category("Travel")
+                .date(null)
+                .build();
+
+        when(expenseRepository.findByUserAndDateBetweenOrderByDateDescIdDesc(
+                eq(alice),
+                eq(LocalDate.of(2026, 9, 1)),
+                eq(LocalDate.of(2026, 12, 31))
+        )).thenReturn(List.of(decFirst, novEnd, sepFirst, nullDateExpense));
+        when(budgetRepository.findByUser(alice)).thenReturn(List.of());
+
+        service.getSpendingInsights(month, true);
+
+        ArgumentCaptor<SpendingAnalysisInput> captor =
+                ArgumentCaptor.forClass(SpendingAnalysisInput.class);
+        verify(provider).analyze(captor.capture());
+        SpendingAnalysisInput loaded = captor.getValue();
+
+        assertEquals(alice.getId(), loaded.getUserId());
+        assertEquals(month, loaded.getTargetMonth());
+        assertTrue(loaded.isForceRefresh());
+        assertEquals(1, loaded.getCurrentMonthExpenses().size());
+        assertEquals(1, loaded.getPreviousMonthExpenses().size());
+        assertEquals(2, loaded.getPriorBaselineExpenses().size());
+    }
 }

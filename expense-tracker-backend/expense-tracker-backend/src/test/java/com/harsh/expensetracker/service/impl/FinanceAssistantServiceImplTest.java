@@ -321,4 +321,113 @@ class FinanceAssistantServiceImplTest {
         assertFalse(recovered.isFallbackUsed());
         assertEquals("Food is ₹3,000.", recovered.getAnswer());
     }
+
+    @Test
+    void includesStructuredRecommendationsAndSavingsOpportunitiesInVerifiedContext() {
+        stubAliceExpenses();
+        when(chatModel.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(
+                        new AssistantMessage("Food spending is ₹3000.00 (85.71% of your INR 3,500 budget), with ₹500 potential savings.")))));
+
+        FinanceChatResponse response = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("How can I reduce my Food budget risk?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertTrue(response.isAiEnhanced());
+        assertFalse(response.isFallbackUsed());
+
+        ArgumentCaptor<Prompt> captor = ArgumentCaptor.forClass(Prompt.class);
+        verify(chatModel).call(captor.capture());
+        String promptContents = captor.getValue().getContents();
+        assertTrue(promptContents.contains("\"recommendations\":["));
+        assertTrue(promptContents.contains("\"type\":\"BUDGET_WARNING\""));
+        assertTrue(promptContents.contains("\"savingsOpportunities\":["));
+        assertTrue(promptContents.contains("\"type\":\"SAVING_OPPORTUNITY\""));
+        assertTrue(promptContents.contains("\"potentialMonthlySavings\":500.00"));
+        assertTrue(promptContents.contains("do NOT suggest any rupee-denominated savings target"));
+    }
+
+    @Test
+    void fallsBackWhenModelInventsUnsupportedSavingsOrEchoesUserSuppliedAmount() {
+        // Healthy budget (60% used) -> potentialMonthlySavings = 0.00 and 2000 is NOT in verified insights
+        when(expenseRepository.findByUserAndDateBetweenOrderByDateDescIdDesc(
+                eq(alice),
+                eq(LocalDate.of(2026, 9, 1)),
+                eq(LocalDate.of(2026, 12, 31))
+        )).thenReturn(List.of(
+                Expense.builder()
+                        .user(alice)
+                        .title("Groceries")
+                        .amount(new BigDecimal("3000.00"))
+                        .category("Food")
+                        .date(LocalDate.of(2026, 12, 5))
+                        .build(),
+                Expense.builder()
+                        .user(alice)
+                        .title("Prev Groceries")
+                        .amount(new BigDecimal("1500.00"))
+                        .category("Food")
+                        .date(LocalDate.of(2026, 11, 10))
+                        .build()
+        ));
+        when(budgetRepository.findByUser(alice)).thenReturn(List.of(
+                Budget.builder().user(alice).category("Food").amount(new BigDecimal("5000.00")).build()
+        ));
+
+        // User asks about ₹2,000 and model echoes ₹2,000 as a savings target -> must fall back
+        when(chatModel.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(
+                        new AssistantMessage("To save ₹2,000 next month, cut your Food spending by ₹2,000.")))));
+
+        FinanceChatResponse echoedUserAmount = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("How can I save ₹2,000 next month?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertFalse(echoedUserAmount.isAiEnhanced());
+        assertTrue(echoedUserAmount.isFallbackUsed());
+        assertTrue(echoedUserAmount.getFallbackReason().contains("unverified"));
+        assertTrue(echoedUserAmount.getAnswer().contains("₹0"));
+
+        // Model invents ₹550 out of thin air -> must fall back too
+        when(chatModel.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(
+                        new AssistantMessage("You can save ₹550 on Food this month.")))));
+
+        FinanceChatResponse hallucinatedAmount = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("How can I save money?")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertFalse(hallucinatedAmount.isAiEnhanced());
+        assertTrue(hallucinatedAmount.isFallbackUsed());
+        assertTrue(hallucinatedAmount.getFallbackReason().contains("unverified"));
+    }
+
+    @Test
+    void acceptsOrdinaryPercentagesYearsAndExpenseCountsWithoutFalsePositiveFallback() {
+        stubAliceExpenses();
+        when(chatModel.call(any(Prompt.class)))
+                .thenReturn(new ChatResponse(List.of(new Generation(
+                        new AssistantMessage("In December 2026, you recorded 1 expense totaling ₹3,000 (85.71% of your ₹3,500 budget, up 50% vs 2026-11).")))));
+
+        FinanceChatResponse response = service.askQuestion(
+                FinanceChatRequest.builder()
+                        .question("Summarize my Food spending.")
+                        .month("2026-12")
+                        .build()
+        );
+
+        assertTrue(response.isAiEnhanced());
+        assertFalse(response.isFallbackUsed());
+        assertTrue(response.getAnswer().contains("85.71%"));
+        assertTrue(response.getAnswer().contains("1 expense"));
+    }
 }
