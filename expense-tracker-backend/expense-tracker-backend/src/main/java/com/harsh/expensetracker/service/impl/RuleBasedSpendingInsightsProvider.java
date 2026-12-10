@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -35,6 +36,8 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
 
     public static final String ENGINE_ID = "EXPLAINABLE_RULE_BASED";
 
+    private static final int BASELINE_WINDOW_MONTHS = 3;
+    private static final BigDecimal ZERO_MONEY = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
     private static final BigDecimal UNUSUAL_INCREASE_PERCENT = BigDecimal.valueOf(25);
     private static final BigDecimal UNUSUAL_INCREASE_MIN_DELTA = BigDecimal.valueOf(100);
@@ -90,7 +93,10 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
                 budgetByKey
         );
 
-        HighestCategoryResponse highestCategory = categoryAnalysis.isEmpty()
+        HighestCategoryResponse highestCategory =
+                !hasExpenses
+                        || categoryAnalysis.isEmpty()
+                        || categoryAnalysis.get(0).getCurrentMonthAmount().compareTo(BigDecimal.ZERO) <= 0
                 ? null
                 : HighestCategoryResponse.builder()
                         .category(categoryAnalysis.get(0).getCategory())
@@ -190,22 +196,29 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
             Map<String, BigDecimal> baselineAverageByCategory,
             Map<String, Budget> budgetByKey) {
 
+        Set<String> allKeys = new LinkedHashSet<>(currentByCategory.keySet());
+        allKeys.addAll(previousByCategory.keySet());
+
         List<CategorySpendingInsight> results = new ArrayList<>();
 
-        for (Map.Entry<String, CategoryAccumulator> entry : currentByCategory.entrySet()) {
-            String key = entry.getKey();
-            CategoryAccumulator currentAcc = entry.getValue();
+        for (String key : allKeys) {
+            CategoryAccumulator currentAcc = currentByCategory.get(key);
             CategoryAccumulator previousAcc = previousByCategory.get(key);
             Budget budget = budgetByKey.get(key);
 
-            String displayCategory = budget != null && budget.getCategory() != null
+            String fallbackDisplay = currentAcc != null
+                    ? currentAcc.displayName
+                    : previousAcc.displayName;
+            String displayCategory = budget != null && budget.getCategory() != null && !budget.getCategory().isBlank()
                     ? budget.getCategory().trim()
-                    : currentAcc.displayName;
+                    : fallbackDisplay;
 
-            BigDecimal currentAmount = currentAcc.total.setScale(2, RoundingMode.HALF_UP);
+            BigDecimal currentAmount = currentAcc != null
+                    ? currentAcc.total.setScale(2, RoundingMode.HALF_UP)
+                    : ZERO_MONEY;
             BigDecimal previousAmount = previousAcc != null
                     ? previousAcc.total.setScale(2, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                    : ZERO_MONEY;
 
             BigDecimal changeAmount = currentAmount.subtract(previousAmount).setScale(2, RoundingMode.HALF_UP);
             BigDecimal changePercent = previousAmount.compareTo(BigDecimal.ZERO) > 0
@@ -214,7 +227,7 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
 
             BigDecimal percentageOfTotal = currentTotal.compareTo(BigDecimal.ZERO) > 0
                     ? calculatePercentage(currentAmount, currentTotal)
-                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                    : ZERO_MONEY;
 
             BigDecimal budgetLimit = null;
             BigDecimal budgetUsedPercent = null;
@@ -223,13 +236,14 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
                 budgetUsedPercent = calculatePercentage(currentAmount, budgetLimit);
             }
 
-            boolean unusualIncrease = isUnusualIncrease(
-                    currentAmount,
-                    previousAmount,
-                    changeAmount,
-                    changePercent,
-                    baselineAverageByCategory.get(key)
-            );
+            boolean unusualIncrease = currentAmount.compareTo(BigDecimal.ZERO) > 0
+                    && isUnusualIncrease(
+                            currentAmount,
+                            previousAmount,
+                            changeAmount,
+                            changePercent,
+                            baselineAverageByCategory.get(key)
+                    );
 
             results.add(CategorySpendingInsight.builder()
                     .category(displayCategory)
@@ -238,14 +252,17 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
                     .changeAmount(changeAmount)
                     .changePercent(changePercent)
                     .percentageOfTotal(percentageOfTotal)
-                    .expenseCount(currentAcc.count)
+                    .expenseCount(currentAcc != null ? currentAcc.count : 0)
                     .budgetLimit(budgetLimit)
                     .budgetUsedPercent(budgetUsedPercent)
                     .unusualIncrease(unusualIncrease)
                     .build());
         }
 
-        results.sort(Comparator.comparing(CategorySpendingInsight::getCurrentMonthAmount).reversed());
+        results.sort(
+                Comparator.comparing(CategorySpendingInsight::getCurrentMonthAmount).reversed()
+                        .thenComparing(Comparator.comparing(CategorySpendingInsight::getPreviousMonthAmount).reversed())
+        );
         return results;
     }
 
@@ -373,49 +390,52 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
             }
 
             BigDecimal usedPct = insight.getBudgetUsedPercent();
-            if (usedPct.compareTo(BUDGET_EXCEEDED_PERCENT) >= 0) {
-                BigDecimal overage = insight.getCurrentMonthAmount().subtract(insight.getBudgetLimit());
-                BigDecimal suggestedCut = overage.compareTo(BigDecimal.ZERO) > 0
-                        ? overage.setScale(2, RoundingMode.HALF_UP)
-                        : computeSuggestedCut(insight.getCurrentMonthAmount(), new BigDecimal("0.10"));
+            BigDecimal overage = insight.getCurrentMonthAmount()
+                    .subtract(insight.getBudgetLimit())
+                    .setScale(2, RoundingMode.HALF_UP);
 
-                String msg = overage.compareTo(BigDecimal.ZERO) > 0
-                        ? String.format(
+            if (overage.compareTo(BigDecimal.ZERO) > 0) {
+                recommendations.add(SpendingRecommendation.builder()
+                        .type("BUDGET_EXCEEDED")
+                        .severity("ALERT")
+                        .category(insight.getCategory())
+                        .title(insight.getCategory() + " budget exceeded")
+                        .message(String.format(
                                 "You have spent %s%% of your monthly %s budget (%s of %s), exceeding it by %s.",
                                 formatPercent(usedPct),
                                 insight.getCategory(),
                                 formatInr(insight.getCurrentMonthAmount()),
                                 formatInr(insight.getBudgetLimit()),
-                                formatInr(overage))
-                        : String.format(
-                                "You have used 100%% of your monthly %s budget (%s of %s).",
-                                insight.getCategory(),
-                                formatInr(insight.getCurrentMonthAmount()),
-                                formatInr(insight.getBudgetLimit()));
-
-                recommendations.add(SpendingRecommendation.builder()
-                        .type("BUDGET_EXCEEDED")
-                        .severity("ALERT")
-                        .category(insight.getCategory())
-                        .title(insight.getCategory() + " budget limit reached")
-                        .message(msg)
-                        .potentialMonthlySavings(suggestedCut)
+                                formatInr(overage)))
+                        .potentialMonthlySavings(overage)
                         .build());
 
-                if (suggestedCut.compareTo(BigDecimal.ZERO) > 0) {
-                    savingsOpportunities.add(SpendingRecommendation.builder()
-                            .type("SAVING_OPPORTUNITY")
-                            .severity("ALERT")
-                            .category(insight.getCategory())
-                            .title("Realign " + insight.getCategory() + " with budget")
-                            .message(String.format(
-                                    "Reducing %s expenses by %s could bring your spending back within budget and improve your monthly savings.",
-                                    insight.getCategory(),
-                                    formatInr(suggestedCut)))
-                            .potentialMonthlySavings(suggestedCut)
-                            .build());
-                    categoriesWithSavings.add(normalizeCategoryKey(insight.getCategory()));
-                }
+                savingsOpportunities.add(SpendingRecommendation.builder()
+                        .type("SAVING_OPPORTUNITY")
+                        .severity("ALERT")
+                        .category(insight.getCategory())
+                        .title("Realign " + insight.getCategory() + " with budget")
+                        .message(String.format(
+                                "Reducing %s expenses by %s could bring your spending back within budget and improve your monthly savings.",
+                                insight.getCategory(),
+                                formatInr(overage)))
+                        .potentialMonthlySavings(overage)
+                        .build());
+                categoriesWithSavings.add(normalizeCategoryKey(insight.getCategory()));
+            } else if (usedPct.compareTo(BUDGET_EXCEEDED_PERCENT) >= 0) {
+                recommendations.add(SpendingRecommendation.builder()
+                        .type("BUDGET_LIMIT_REACHED")
+                        .severity("WARNING")
+                        .category(insight.getCategory())
+                        .title(insight.getCategory() + " budget limit reached")
+                        .message(String.format(
+                                "You have used %s%% of your monthly %s budget (%s of %s). Your budget limit is reached with no overage.",
+                                formatPercent(usedPct),
+                                insight.getCategory(),
+                                formatInr(insight.getCurrentMonthAmount()),
+                                formatInr(insight.getBudgetLimit())))
+                        .potentialMonthlySavings(ZERO_MONEY)
+                        .build());
             } else if (usedPct.compareTo(BUDGET_WARNING_PERCENT) >= 0) {
                 recommendations.add(SpendingRecommendation.builder()
                         .type("BUDGET_WARNING")
@@ -428,7 +448,7 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
                                 insight.getCategory(),
                                 formatInr(insight.getCurrentMonthAmount()),
                                 formatInr(insight.getBudgetLimit())))
-                        .potentialMonthlySavings(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
+                        .potentialMonthlySavings(ZERO_MONEY)
                         .build());
             }
         }
@@ -442,106 +462,156 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
             String key = normalizeCategoryKey(insight.getCategory());
             if (insight.getPreviousMonthAmount().compareTo(BigDecimal.ZERO) > 0
                     && insight.getChangePercent() != null) {
-                BigDecimal suggestedCut = computeSuggestedCut(
+                String alertTitle = insight.getCategory() + " spending spike";
+                String alertMsg = String.format(
+                        "%s spending increased by %s%% compared with last month (%s vs %s).",
+                        insight.getCategory(),
+                        formatPercent(insight.getChangePercent()),
+                        formatInr(insight.getCurrentMonthAmount()),
+                        formatInr(insight.getPreviousMonthAmount()));
+                String opportunityTitle = "Trim " + insight.getCategory() + " increase";
+
+                addUnusualIncreaseGuidance(
+                        insight,
+                        key,
                         insight.getChangeAmount(),
-                        new BigDecimal("0.50")
+                        alertTitle,
+                        alertMsg,
+                        opportunityTitle,
+                        categoriesWithSavings,
+                        recommendations,
+                        savingsOpportunities
                 );
-                if (suggestedCut.compareTo(insight.getCurrentMonthAmount()) > 0) {
-                    suggestedCut = insight.getCurrentMonthAmount();
-                }
-
-                recommendations.add(SpendingRecommendation.builder()
-                        .type("UNUSUAL_INCREASE")
-                        .severity("WARNING")
-                        .category(insight.getCategory())
-                        .title(insight.getCategory() + " spending spike")
-                        .message(String.format(
-                                "%s spending increased by %s%% compared with last month (%s vs %s).",
-                                insight.getCategory(),
-                                formatPercent(insight.getChangePercent()),
-                                formatInr(insight.getCurrentMonthAmount()),
-                                formatInr(insight.getPreviousMonthAmount())))
-                        .potentialMonthlySavings(suggestedCut)
-                        .build());
-
-                if (suggestedCut.compareTo(BigDecimal.ZERO) > 0 && !categoriesWithSavings.contains(key)) {
-                    savingsOpportunities.add(SpendingRecommendation.builder()
-                            .type("SAVING_OPPORTUNITY")
-                            .severity("WARNING")
-                            .category(insight.getCategory())
-                            .title("Trim " + insight.getCategory() + " increase")
-                            .message(String.format(
-                                    "Reducing unnecessary %s expenses by %s could improve your monthly savings.",
-                                    insight.getCategory(),
-                                    formatInr(suggestedCut)))
-                            .potentialMonthlySavings(suggestedCut)
-                            .build());
-                    categoriesWithSavings.add(key);
-                }
             } else {
                 BigDecimal avg = baselineAverageByCategory.get(key);
                 if (avg != null && avg.compareTo(BigDecimal.ZERO) > 0) {
                     BigDecimal delta = insight.getCurrentMonthAmount().subtract(avg);
                     BigDecimal pctAboveAvg = calculatePercentage(delta, avg);
-                    BigDecimal suggestedCut = computeSuggestedCut(delta, new BigDecimal("0.50"));
+                    String alertTitle = insight.getCategory() + " above recent average";
+                    String alertMsg = String.format(
+                            "%s spending (%s) is %s%% above your recent monthly average (%s).",
+                            insight.getCategory(),
+                            formatInr(insight.getCurrentMonthAmount()),
+                            formatPercent(pctAboveAvg),
+                            formatInr(avg));
+                    String opportunityTitle = "Normalize " + insight.getCategory() + " spending";
 
-                    recommendations.add(SpendingRecommendation.builder()
-                            .type("UNUSUAL_INCREASE")
-                            .severity("WARNING")
-                            .category(insight.getCategory())
-                            .title(insight.getCategory() + " above recent average")
-                            .message(String.format(
-                                    "%s spending (%s) is %s%% above your recent monthly average (%s).",
-                                    insight.getCategory(),
-                                    formatInr(insight.getCurrentMonthAmount()),
-                                    formatPercent(pctAboveAvg),
-                                    formatInr(avg)))
-                            .potentialMonthlySavings(suggestedCut)
-                            .build());
-
-                    if (suggestedCut.compareTo(BigDecimal.ZERO) > 0 && !categoriesWithSavings.contains(key)) {
-                        savingsOpportunities.add(SpendingRecommendation.builder()
-                                .type("SAVING_OPPORTUNITY")
-                                .severity("WARNING")
-                                .category(insight.getCategory())
-                                .title("Normalize " + insight.getCategory() + " spending")
-                                .message(String.format(
-                                        "Reducing unnecessary %s expenses by %s could improve your monthly savings.",
-                                        insight.getCategory(),
-                                        formatInr(suggestedCut)))
-                                .potentialMonthlySavings(suggestedCut)
-                                .build());
-                        categoriesWithSavings.add(key);
-                    }
+                    addUnusualIncreaseGuidance(
+                            insight,
+                            key,
+                            delta,
+                            alertTitle,
+                            alertMsg,
+                            opportunityTitle,
+                            categoriesWithSavings,
+                            recommendations,
+                            savingsOpportunities
+                    );
                 }
             }
         }
 
-        // 5. General saving opportunity on top category if not already covered
+        // 5. Top-category budget guidance only when unbudgeted and not already flagged
+        CategorySpendingInsight topInsight = categoryAnalysis.isEmpty() ? null : categoryAnalysis.get(0);
         if (highestCategory != null
+                && topInsight != null
                 && highestCategory.getAmount().compareTo(BigDecimal.valueOf(200)) >= 0) {
             String topKey = normalizeCategoryKey(highestCategory.getCategory());
-            if (!categoriesWithSavings.contains(topKey)) {
-                BigDecimal suggestedCut = computeSuggestedCut(
-                        highestCategory.getAmount(),
-                        new BigDecimal("0.10")
-                );
-                if (suggestedCut.compareTo(BigDecimal.ZERO) > 0) {
-                    SpendingRecommendation opportunity = SpendingRecommendation.builder()
-                            .type("SAVING_OPPORTUNITY")
-                            .severity("INFO")
-                            .category(highestCategory.getCategory())
-                            .title("Save on " + highestCategory.getCategory())
-                            .message(String.format(
-                                    "Reducing unnecessary %s expenses by %s could improve your monthly savings.",
-                                    highestCategory.getCategory(),
-                                    formatInr(suggestedCut)))
-                            .potentialMonthlySavings(suggestedCut)
-                            .build();
-                    savingsOpportunities.add(opportunity);
-                    recommendations.add(opportunity);
-                }
+            if (!categoriesWithSavings.contains(topKey)
+                    && topInsight.getBudgetLimit() == null
+                    && !topInsight.isUnusualIncrease()) {
+                recommendations.add(SpendingRecommendation.builder()
+                        .type("BUDGET_SUGGESTION")
+                        .severity("INFO")
+                        .category(highestCategory.getCategory())
+                        .title("Set a monthly budget for " + highestCategory.getCategory())
+                        .message(String.format(
+                                "%s is your highest-spending unbudgeted category at %s this month. Setting a monthly budget can help you track headroom.",
+                                highestCategory.getCategory(),
+                                formatInr(highestCategory.getAmount())))
+                        .potentialMonthlySavings(ZERO_MONEY)
+                        .build());
             }
+        }
+    }
+
+    private void addUnusualIncreaseGuidance(
+            CategorySpendingInsight insight,
+            String key,
+            BigDecimal increaseBase,
+            String alertTitle,
+            String alertMessage,
+            String opportunityTitle,
+            Set<String> categoriesWithSavings,
+            List<SpendingRecommendation> recommendations,
+            List<SpendingRecommendation> savingsOpportunities) {
+
+        boolean hasBudget = insight.getBudgetLimit() != null && insight.getBudgetUsedPercent() != null;
+        boolean withinHealthyBudget = hasBudget
+                && insight.getBudgetUsedPercent().compareTo(BUDGET_WARNING_PERCENT) < 0;
+        boolean atOrAboveBudgetLimit = hasBudget
+                && (insight.getBudgetUsedPercent().compareTo(BUDGET_EXCEEDED_PERCENT) >= 0
+                        || insight.getCurrentMonthAmount().compareTo(insight.getBudgetLimit()) >= 0);
+        boolean alreadyHasSavings = categoriesWithSavings.contains(key);
+
+        if (withinHealthyBudget) {
+            recommendations.add(SpendingRecommendation.builder()
+                    .type("UNUSUAL_INCREASE")
+                    .severity("INFO")
+                    .category(insight.getCategory())
+                    .title(alertTitle + " (within budget)")
+                    .message(alertMessage + String.format(
+                            " Spending remains within your %s budget (%s%% used).",
+                            formatInr(insight.getBudgetLimit()),
+                            formatPercent(insight.getBudgetUsedPercent())))
+                    .potentialMonthlySavings(ZERO_MONEY)
+                    .build());
+            return;
+        }
+
+        recommendations.add(SpendingRecommendation.builder()
+                .type("UNUSUAL_INCREASE")
+                .severity("WARNING")
+                .category(insight.getCategory())
+                .title(alertTitle)
+                .message(alertMessage)
+                .potentialMonthlySavings(ZERO_MONEY)
+                .build());
+
+        if (alreadyHasSavings || atOrAboveBudgetLimit) {
+            return;
+        }
+
+        BigDecimal suggestedCut = computeSuggestedCut(increaseBase, new BigDecimal("0.50"));
+        if (suggestedCut.compareTo(insight.getCurrentMonthAmount()) > 0) {
+            suggestedCut = insight.getCurrentMonthAmount().setScale(2, RoundingMode.HALF_UP);
+        }
+
+        if (hasBudget) {
+            BigDecimal remainingHeadroom = insight.getBudgetLimit()
+                    .subtract(insight.getCurrentMonthAmount())
+                    .setScale(2, RoundingMode.HALF_UP);
+            if (remainingHeadroom.compareTo(BigDecimal.ZERO) <= 0) {
+                return;
+            }
+            if (suggestedCut.compareTo(remainingHeadroom) > 0) {
+                suggestedCut = remainingHeadroom;
+            }
+        }
+
+        if (suggestedCut.compareTo(BigDecimal.ZERO) > 0) {
+            savingsOpportunities.add(SpendingRecommendation.builder()
+                    .type("SAVING_OPPORTUNITY")
+                    .severity("WARNING")
+                    .category(insight.getCategory())
+                    .title(opportunityTitle)
+                    .message(String.format(
+                            "Reducing unnecessary %s expenses by %s could improve your monthly savings.",
+                            insight.getCategory(),
+                            formatInr(suggestedCut)))
+                    .potentialMonthlySavings(suggestedCut)
+                    .build());
+            categoriesWithSavings.add(key);
         }
     }
 
@@ -611,28 +681,27 @@ public class RuleBasedSpendingInsightsProvider implements SpendingInsightsProvid
             List<Expense> baselineExpenses,
             YearMonth currentMonth) {
 
+        YearMonth windowStart = currentMonth.minusMonths(BASELINE_WINDOW_MONTHS);
         Map<String, BigDecimal> totalsByCategory = new HashMap<>();
-        Map<String, Set<YearMonth>> monthsByCategory = new HashMap<>();
 
         for (Expense expense : baselineExpenses) {
             if (expense == null || expense.getAmount() == null || expense.getDate() == null) {
                 continue;
             }
             YearMonth ym = YearMonth.from(expense.getDate());
-            if (!ym.isBefore(currentMonth)) {
+            if (ym.isBefore(windowStart) || !ym.isBefore(currentMonth)) {
                 continue;
             }
             String key = normalizeCategoryKey(normalizeDisplayCategory(expense.getCategory()));
             totalsByCategory.merge(key, expense.getAmount(), BigDecimal::add);
-            monthsByCategory.computeIfAbsent(key, k -> new HashSet<>()).add(ym);
         }
 
+        BigDecimal divisor = BigDecimal.valueOf(BASELINE_WINDOW_MONTHS);
         Map<String, BigDecimal> averages = new HashMap<>();
         for (Map.Entry<String, BigDecimal> entry : totalsByCategory.entrySet()) {
-            int monthCount = Math.max(1, monthsByCategory.getOrDefault(entry.getKey(), Set.of()).size());
             averages.put(
                     entry.getKey(),
-                    entry.getValue().divide(BigDecimal.valueOf(monthCount), 2, RoundingMode.HALF_UP)
+                    entry.getValue().divide(divisor, 2, RoundingMode.HALF_UP)
             );
         }
         return averages;
