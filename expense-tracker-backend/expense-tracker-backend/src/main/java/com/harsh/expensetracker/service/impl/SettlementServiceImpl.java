@@ -8,7 +8,6 @@ import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
-import com.harsh.expensetracker.repository.GroupExpenseRepository;
 import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.UserRepository;
@@ -17,9 +16,13 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,7 +32,6 @@ import java.util.Map;
 public class SettlementServiceImpl implements SettlementService {
 
     private final ExpenseGroupRepository groupRepository;
-    private final GroupExpenseRepository expenseRepository;
     private final GroupExpenseSplitRepository splitRepository;
     private final GroupMemberRepository memberRepository;
     private final UserRepository userRepository;
@@ -71,6 +73,7 @@ public class SettlementServiceImpl implements SettlementService {
     }
 
     @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<SettlementResponse> getSettlements(Long groupId) {
 
         User loggedInUser = getLoggedInUser();
@@ -79,116 +82,149 @@ public class SettlementServiceImpl implements SettlementService {
 
         verifyGroupAccess(group, loggedInUser);
 
-        List<GroupExpense> expenses =
-                expenseRepository.findByGroup(group);
+        List<GroupExpenseSplit> splits =
+                splitRepository.findByGroupWithExpenseAndUsers(group);
 
         Map<Long, BigDecimal> balances = new HashMap<>();
         Map<Long, User> users = new HashMap<>();
 
-        for (GroupExpense expense : expenses) {
+        for (GroupExpenseSplit split : splits) {
+
+            if (split == null || split.getPaymentStatus() == SplitPaymentStatus.PAID) {
+                continue;
+            }
+
+            GroupExpense expense = split.getGroupExpense();
+            if (expense == null
+                    || expense.getGroup() == null
+                    || !group.getId().equals(expense.getGroup().getId())) {
+                continue;
+            }
 
             User paidBy = expense.getPaidBy();
+            User user = split.getUser();
+            if (paidBy == null || user == null || user.getId().equals(paidBy.getId())) {
+                continue;
+            }
 
-            users.put(paidBy.getId(), paidBy);
+            if (split.getShareAmount() == null) {
+                continue;
+            }
 
-            List<GroupExpenseSplit> splits =
-                    splitRepository.findByGroupExpense(expense);
+            BigDecimal share = split.getShareAmount().setScale(2, RoundingMode.HALF_UP);
+            if (share.compareTo(BigDecimal.ZERO) <= 0) {
+                continue;
+            }
 
-            for (GroupExpenseSplit split : splits) {
+            users.putIfAbsent(paidBy.getId(), paidBy);
+            users.putIfAbsent(user.getId(), user);
 
-                if (split.getPaymentStatus() == SplitPaymentStatus.PAID) {
-                    continue;
-                }
+            balances.merge(paidBy.getId(), share, BigDecimal::add);
+            balances.merge(user.getId(), share.negate(), BigDecimal::add);
+        }
 
-                User user = split.getUser();
+        List<BalanceEntry> creditors = new ArrayList<>();
+        List<BalanceEntry> debtors = new ArrayList<>();
 
-                if (user.getId().equals(paidBy.getId())) {
-                    continue;
-                }
-
-                users.put(user.getId(), user);
-
-                BigDecimal share = split.getShareAmount();
-
-                balances.put(
-                        paidBy.getId(),
-                        balances.getOrDefault(
-                                paidBy.getId(),
-                                BigDecimal.ZERO
-                        ).add(share)
-                );
-
-                balances.put(
-                        user.getId(),
-                        balances.getOrDefault(
-                                user.getId(),
-                                BigDecimal.ZERO
-                        ).subtract(share)
-                );
+        for (Map.Entry<Long, BigDecimal> entry : balances.entrySet()) {
+            BigDecimal net = entry.getValue().setScale(2, RoundingMode.HALF_UP);
+            if (net.compareTo(BigDecimal.ZERO) > 0) {
+                creditors.add(new BalanceEntry(entry.getKey(), net));
+            } else if (net.compareTo(BigDecimal.ZERO) < 0) {
+                debtors.add(new BalanceEntry(entry.getKey(), net.abs()));
             }
         }
 
-        List<Long> creditors = new ArrayList<>();
-        List<Long> debtors = new ArrayList<>();
+        Comparator<BalanceEntry> deterministicOrder =
+                Comparator.comparing(BalanceEntry::getAmount).reversed()
+                        .thenComparing(BalanceEntry::getUserId);
 
-        for (Map.Entry<Long, BigDecimal> entry :
-                balances.entrySet()) {
+        creditors.sort(deterministicOrder);
+        debtors.sort(deterministicOrder);
 
-            if (entry.getValue().compareTo(BigDecimal.ZERO) > 0) {
-                creditors.add(entry.getKey());
-            } else if (
-                    entry.getValue().compareTo(BigDecimal.ZERO) < 0) {
-                debtors.add(entry.getKey());
+        List<SettlementResponse> settlements = new ArrayList<>();
+
+        // Exact-amount matches first (deterministic by largest amount, then userId)
+        for (BalanceEntry debtor : debtors) {
+            if (debtor.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+                continue;
             }
-        }
-
-        List<SettlementResponse> settlements =
-                new ArrayList<>();
-
-        for (Long debtorId : debtors) {
-
-            BigDecimal debt =
-                    balances.get(debtorId).abs();
-
-            for (Long creditorId : creditors) {
-
-                BigDecimal credit =
-                        balances.get(creditorId);
-
-                if (debt.compareTo(BigDecimal.ZERO) <= 0) {
+            for (BalanceEntry creditor : creditors) {
+                if (creditor.getAmount().compareTo(debtor.getAmount()) == 0) {
+                    BigDecimal exactAmount = debtor.getAmount().setScale(2, RoundingMode.HALF_UP);
+                    settlements.add(SettlementResponse.builder()
+                            .fromUser(users.get(debtor.getUserId()).getFullName())
+                            .toUser(users.get(creditor.getUserId()).getFullName())
+                            .amount(exactAmount)
+                            .build());
+                    debtor.setAmount(BigDecimal.ZERO);
+                    creditor.setAmount(BigDecimal.ZERO);
                     break;
                 }
+            }
+        }
 
-                if (credit.compareTo(BigDecimal.ZERO) <= 0) {
-                    continue;
-                }
+        // Deterministic greedy matching on remaining non-zero balances
+        List<BalanceEntry> remainingDebtors = debtors.stream()
+                .filter(d -> d.getAmount().compareTo(BigDecimal.ZERO) > 0)
+                .sorted(deterministicOrder)
+                .toList();
+        List<BalanceEntry> remainingCreditors = creditors.stream()
+                .filter(c -> c.getAmount().compareTo(BigDecimal.ZERO) > 0)
+                .sorted(deterministicOrder)
+                .toList();
 
-                BigDecimal amount =
-                        debt.min(credit);
+        int dIdx = 0;
+        int cIdx = 0;
+        while (dIdx < remainingDebtors.size() && cIdx < remainingCreditors.size()) {
+            BalanceEntry debtor = remainingDebtors.get(dIdx);
+            BalanceEntry creditor = remainingCreditors.get(cIdx);
 
-                settlements.add(
-                        SettlementResponse.builder()
-                                .fromUser(
-                                        users.get(debtorId)
-                                                .getFullName()
-                                )
-                                .toUser(
-                                        users.get(creditorId)
-                                                .getFullName()
-                                )
-                                .amount(amount)
-                                .build()
-                );
+            BigDecimal amount = debtor.getAmount()
+                    .min(creditor.getAmount())
+                    .setScale(2, RoundingMode.HALF_UP);
 
-                debt = debt.subtract(amount);
+            if (amount.compareTo(BigDecimal.ZERO) > 0) {
+                settlements.add(SettlementResponse.builder()
+                        .fromUser(users.get(debtor.getUserId()).getFullName())
+                        .toUser(users.get(creditor.getUserId()).getFullName())
+                        .amount(amount)
+                        .build());
+            }
 
-                balances.put(
-                        creditorId,
-                        credit.subtract(amount)
-                );
+            debtor.setAmount(debtor.getAmount().subtract(amount));
+            creditor.setAmount(creditor.getAmount().subtract(amount));
+
+            if (debtor.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+                dIdx++;
+            }
+            if (creditor.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+                cIdx++;
             }
         }
 
         return settlements;
+    }
+
+    private static final class BalanceEntry {
+        private final Long userId;
+        private BigDecimal amount;
+
+        private BalanceEntry(Long userId, BigDecimal amount) {
+            this.userId = userId;
+            this.amount = amount;
+        }
+
+        private Long getUserId() {
+            return userId;
+        }
+
+        private BigDecimal getAmount() {
+            return amount;
+        }
+
+        private void setAmount(BigDecimal amount) {
+            this.amount = amount;
+        }
     }
 }

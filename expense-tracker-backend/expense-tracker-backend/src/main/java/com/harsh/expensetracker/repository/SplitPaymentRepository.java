@@ -4,16 +4,23 @@ import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.PaymentStatus;
 import com.harsh.expensetracker.entity.SplitPayment;
 import com.harsh.expensetracker.entity.User;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
+import java.util.Optional;
 
 @Repository
 public interface SplitPaymentRepository extends JpaRepository<SplitPayment, Long> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from SplitPayment p where p.id = :id")
+    Optional<SplitPayment> findByIdForUpdate(@Param("id") Long id);
 
     List<SplitPayment> findByGroupRefOrderByCreatedAtDesc(Long groupRef);
 

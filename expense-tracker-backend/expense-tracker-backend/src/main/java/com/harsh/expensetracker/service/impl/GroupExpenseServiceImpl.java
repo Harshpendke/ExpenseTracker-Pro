@@ -3,7 +3,9 @@ package com.harsh.expensetracker.service.impl;
 import com.harsh.expensetracker.dto.GroupExpenseResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
+import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.PaymentStatus;
+import com.harsh.expensetracker.entity.SplitPayment;
 import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.AccessDeniedException;
@@ -15,13 +17,16 @@ import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupExpenseService;
+import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 @Service
 @RequiredArgsConstructor
@@ -33,6 +38,7 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
     private final GroupMemberRepository groupMemberRepository;
     private final SplitPaymentRepository splitPaymentRepository;
     private final UserRepository userRepository;
+    private final EntityManager entityManager;
 
     private User getLoggedInUser() {
 
@@ -181,24 +187,89 @@ public class GroupExpenseServiceImpl implements GroupExpenseService {
                     "Only the group creator or expense payer can delete this shared expense");
         }
 
+        List<GroupExpenseSplit> initialSplits =
+                new ArrayList<>(groupExpenseSplitRepository.findByGroupExpense(expense));
+
+        List<Long> sortedSplitIds = initialSplits.stream()
+                .map(GroupExpenseSplit::getId)
+                .filter(Objects::nonNull)
+                .sorted()
+                .toList();
+
+        if (entityManager != null && !sortedSplitIds.isEmpty()) {
+            entityManager.flush();
+        }
+        for (GroupExpenseSplit split : initialSplits) {
+            if (entityManager != null && split.getId() != null) {
+                entityManager.detach(split);
+            }
+        }
+
+        // Lock order: 1. GroupExpenseSplit (ascending ID), 2. SplitPayment (ascending ID)
+        List<GroupExpenseSplit> lockedSplits = new ArrayList<>();
+        for (Long splitId : sortedSplitIds) {
+            groupExpenseSplitRepository.findByIdForUpdate(splitId)
+                    .ifPresent(lockedSplits::add);
+        }
+
+        List<SplitPayment> candidatePayments = new ArrayList<>();
+        for (GroupExpenseSplit split : lockedSplits) {
+            candidatePayments.addAll(splitPaymentRepository.findBySplit(split));
+        }
+
+        List<Long> sortedPaymentIds = candidatePayments.stream()
+                .map(SplitPayment::getId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .sorted()
+                .toList();
+
+        if (entityManager != null && !sortedPaymentIds.isEmpty()) {
+            entityManager.flush();
+        }
+        for (SplitPayment payment : candidatePayments) {
+            if (entityManager != null && payment.getId() != null) {
+                entityManager.detach(payment);
+            }
+        }
+
+        List<SplitPayment> lockedPayments = new ArrayList<>();
+        for (Long paymentId : sortedPaymentIds) {
+            splitPaymentRepository.findByIdForUpdate(paymentId)
+                    .ifPresent(lockedPayments::add);
+        }
+
         boolean hasConfirmedPayments =
-                splitPaymentRepository.existsByExpenseRefAndStatus(
-                        expense.getId(),
-                        PaymentStatus.CONFIRMED);
+                lockedPayments.stream()
+                        .anyMatch(payment -> payment.getStatus() == PaymentStatus.CONFIRMED)
+                        || splitPaymentRepository.existsByExpenseRefAndStatus(
+                                expense.getId(),
+                                PaymentStatus.CONFIRMED);
         boolean hasPaidSplits =
-                groupExpenseSplitRepository.existsByGroupExpenseAndPaymentStatus(
-                        expense,
-                        SplitPaymentStatus.PAID);
+                lockedSplits.stream()
+                        .anyMatch(split -> split.getPaymentStatus() == SplitPaymentStatus.PAID)
+                        || groupExpenseSplitRepository.existsByGroupExpenseAndPaymentStatus(
+                                expense,
+                                SplitPaymentStatus.PAID);
 
         if (hasConfirmedPayments || hasPaidSplits) {
             throw new IllegalArgumentException(
                     "Cannot delete a shared expense with confirmed or paid shares");
         }
 
-        splitPaymentRepository.rejectPendingForExpense(
-                expense.getId(),
-                PaymentStatus.PENDING,
-                PaymentStatus.REJECTED);
+        boolean hasPendingPayments =
+                lockedPayments.stream()
+                        .anyMatch(payment -> payment.getStatus() == PaymentStatus.PENDING)
+                        || splitPaymentRepository.existsByExpenseRefAndStatus(
+                                expense.getId(),
+                                PaymentStatus.PENDING);
+
+        if (hasPendingPayments || candidatePayments.isEmpty()) {
+            splitPaymentRepository.rejectPendingForExpense(
+                    expense.getId(),
+                    PaymentStatus.PENDING,
+                    PaymentStatus.REJECTED);
+        }
         splitPaymentRepository.detachSplitsForExpense(expense.getId());
         splitPaymentRepository.detachExpense(expense.getId());
         groupExpenseSplitRepository.deleteByGroupExpense(expense);

@@ -17,6 +17,7 @@ import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupExpenseSplitService;
+import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -26,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +44,7 @@ public class GroupExpenseSplitServiceImpl
     private final GroupMemberRepository memberRepository;
     private final UserRepository userRepository;
     private final SplitPaymentRepository paymentRepository;
+    private final EntityManager entityManager;
 
     private User getLoggedInUser() {
 
@@ -176,12 +179,47 @@ public class GroupExpenseSplitServiceImpl
                         split,
                         PaymentStatus.PENDING);
 
-        for (SplitPayment payment : pending) {
-            payment.setAmount(amount);
+        if (pending.isEmpty()) {
+            return;
         }
 
-        if (!pending.isEmpty()) {
-            paymentRepository.saveAll(pending);
+        if (entityManager != null) {
+            entityManager.flush();
+        }
+
+        List<SplitPayment> lockedPending = new ArrayList<>();
+        List<SplitPayment> sorted = pending.stream()
+                .sorted(Comparator.comparing(
+                        SplitPayment::getId,
+                        Comparator.nullsLast(Comparator.naturalOrder())))
+                .toList();
+
+        for (SplitPayment candidate : sorted) {
+            if (candidate.getId() == null) {
+                if (candidate.getStatus() == PaymentStatus.PENDING) {
+                    lockedPending.add(candidate);
+                }
+                continue;
+            }
+            if (entityManager != null) {
+                entityManager.detach(candidate);
+            }
+            paymentRepository.findByIdForUpdate(candidate.getId())
+                    .filter(locked -> locked.getStatus() == PaymentStatus.PENDING)
+                    .ifPresent(lockedPending::add);
+        }
+
+        for (SplitPayment payment : lockedPending) {
+            if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+                payment.setStatus(PaymentStatus.REJECTED);
+                payment.setPendingSplitId(null);
+            } else {
+                payment.setAmount(amount);
+            }
+        }
+
+        if (!lockedPending.isEmpty()) {
+            paymentRepository.saveAll(lockedPending);
         }
     }
 
@@ -293,9 +331,37 @@ public class GroupExpenseSplitServiceImpl
                     "At least one share is required");
         }
 
-        List<GroupExpenseSplit> existing =
+        List<GroupExpenseSplit> initialSplits =
                 new ArrayList<>(
                         splitRepository.findByGroupExpense(expense));
+
+        List<Long> sortedIds = initialSplits.stream()
+                .map(GroupExpenseSplit::getId)
+                .filter(Objects::nonNull)
+                .sorted()
+                .toList();
+
+        if (entityManager != null && !sortedIds.isEmpty()) {
+            entityManager.flush();
+        }
+
+        for (GroupExpenseSplit split : initialSplits) {
+            if (entityManager != null && split.getId() != null) {
+                entityManager.detach(split);
+            }
+        }
+
+        List<GroupExpenseSplit> existing = new ArrayList<>();
+        for (Long splitId : sortedIds) {
+            existing.add(splitRepository.findByIdForUpdate(splitId)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Expense split not found")));
+        }
+        for (GroupExpenseSplit split : initialSplits) {
+            if (split.getId() == null) {
+                existing.add(split);
+            }
+        }
 
         Map<Long, GroupExpenseSplit> byUserId = new LinkedHashMap<>();
 

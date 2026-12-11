@@ -4,7 +4,10 @@ import com.harsh.expensetracker.dto.DistributionShareRequest;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupExpense;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
+import com.harsh.expensetracker.entity.PaymentMethod;
+import com.harsh.expensetracker.entity.PaymentStatus;
 import com.harsh.expensetracker.entity.Role;
+import com.harsh.expensetracker.entity.SplitPayment;
 import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.AccessDeniedException;
@@ -15,10 +18,12 @@ import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
 import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -54,6 +59,9 @@ class GroupExpenseSplitServiceImplTest {
 
     @Mock
     private SplitPaymentRepository paymentRepository;
+
+    @Mock
+    private EntityManager entityManager;
 
     @InjectMocks
     private GroupExpenseSplitServiceImpl splitService;
@@ -158,6 +166,7 @@ class GroupExpenseSplitServiceImplTest {
                 .paymentStatus(SplitPaymentStatus.PAID)
                 .build();
         when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(paidMemberSplit));
+        when(splitRepository.findByIdForUpdate(31L)).thenReturn(Optional.of(paidMemberSplit));
 
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
                 splitService.saveDistribution(10L, 20L, List.of(
@@ -194,7 +203,9 @@ class GroupExpenseSplitServiceImplTest {
                 .build();
 
         when(splitRepository.findByGroupExpense(expense))
-                .thenReturn(List.of(paidFormerMemberSplit, unpaidCreatorSplit));
+                .thenReturn(List.of(unpaidCreatorSplit, paidFormerMemberSplit));
+        when(splitRepository.findByIdForUpdate(31L)).thenReturn(Optional.of(paidFormerMemberSplit));
+        when(splitRepository.findByIdForUpdate(32L)).thenReturn(Optional.of(unpaidCreatorSplit));
         when(paymentRepository.findBySplitAndStatus(any(), any())).thenReturn(List.of());
         when(splitRepository.save(any(GroupExpenseSplit.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -203,6 +214,10 @@ class GroupExpenseSplitServiceImplTest {
                 share(1L, "100.00"),
                 share(3L, "300.00")
         ));
+
+        InOrder lockOrder = inOrder(splitRepository);
+        lockOrder.verify(splitRepository).findByIdForUpdate(31L);
+        lockOrder.verify(splitRepository).findByIdForUpdate(32L);
 
         assertEquals(new BigDecimal("600.00"), paidFormerMemberSplit.getShareAmount());
         assertEquals(new BigDecimal("100.00"), unpaidCreatorSplit.getShareAmount());
@@ -226,6 +241,7 @@ class GroupExpenseSplitServiceImplTest {
                 .paymentStatus(SplitPaymentStatus.PAID)
                 .build();
         when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(paidFormerMemberSplit));
+        when(splitRepository.findByIdForUpdate(31L)).thenReturn(Optional.of(paidFormerMemberSplit));
 
         IllegalArgumentException removeEx = assertThrows(IllegalArgumentException.class, () ->
                 splitService.saveDistribution(10L, 20L, List.of(share(1L, "1000.00"))));
@@ -247,6 +263,46 @@ class GroupExpenseSplitServiceImplTest {
                         share(1L, "400.00"),
                         share(2L, "600.00")
                 )));
+    }
+
+    @Test
+    void redistributingPendingUnpaidShareToZeroRejectsPendingPayment() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
+
+        GroupExpenseSplit creatorSplit = GroupExpenseSplit.builder()
+                .id(31L).groupExpense(expense).user(creator).shareAmount(new BigDecimal("400.00"))
+                .paymentStatus(SplitPaymentStatus.UNPAID).build();
+        GroupExpenseSplit memberSplit = GroupExpenseSplit.builder()
+                .id(32L).groupExpense(expense).user(member).shareAmount(new BigDecimal("600.00"))
+                .paymentStatus(SplitPaymentStatus.UNPAID).build();
+        SplitPayment pending = SplitPayment.builder()
+                .id(41L).group(group).groupRef(10L).expense(expense).expenseRef(20L)
+                .split(memberSplit).pendingSplitId(32L).payer(member).receiver(creator)
+                .amount(new BigDecimal("600.00")).method(PaymentMethod.IN_APP).status(PaymentStatus.PENDING).build();
+
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(creatorSplit, memberSplit));
+        when(splitRepository.findByIdForUpdate(31L)).thenReturn(Optional.of(creatorSplit));
+        when(splitRepository.findByIdForUpdate(32L)).thenReturn(Optional.of(memberSplit));
+        when(paymentRepository.findBySplitAndStatus(creatorSplit, PaymentStatus.PENDING)).thenReturn(List.of());
+        when(paymentRepository.findBySplitAndStatus(memberSplit, PaymentStatus.PENDING)).thenReturn(List.of(pending));
+        when(paymentRepository.findByIdForUpdate(41L)).thenReturn(Optional.of(pending));
+        when(splitRepository.save(any(GroupExpenseSplit.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(paymentRepository.saveAll(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        splitService.saveDistribution(10L, 20L, List.of(
+                share(1L, "1000.00"),
+                share(2L, "0.00")
+        ));
+
+        assertEquals(new BigDecimal("0.00"), memberSplit.getShareAmount());
+        assertEquals(PaymentStatus.REJECTED, pending.getStatus());
+        assertNull(pending.getPendingSplitId());
+        verify(paymentRepository).saveAll(List.of(pending));
     }
 
     @Test
