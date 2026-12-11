@@ -10,6 +10,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.YearMonth;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 
 @RestController
@@ -68,10 +70,25 @@ public class BudgetController {
 
     @GetMapping("/{id}/summary")
     public ResponseEntity<BudgetSummaryResponse> getBudgetSummary(
-            @PathVariable Long id) {
+            @PathVariable Long id,
+            @RequestParam(required = false) String month) {
 
+        if (month == null || month.isBlank()) {
+            return ResponseEntity.ok(budgetService.getBudgetSummary(id));
+        }
+
+        YearMonth targetMonth = parseMonth(month);
         return ResponseEntity.ok(
-                budgetService.getBudgetSummary(id)
+                budgetService.getBudgetSummary(id, targetMonth)
         );
+    }
+
+    private YearMonth parseMonth(String month) {
+        try {
+            return YearMonth.parse(month.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException(
+                    "Invalid month format. Expected YYYY-MM");
+        }
     }
 }

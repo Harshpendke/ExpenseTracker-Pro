@@ -1628,6 +1628,27 @@ class FullStackModuleIntegrationTest {
                         .header("Authorization", "Bearer " + user.token()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.month").value(java.time.YearMonth.now().toString()));
+
+        MvcResult budgetRes = mockMvc.perform(post("/api/budgets")
+                        .header("Authorization", "Bearer " + user.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"category\":\"Food\",\"amount\":500.00}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long budgetId = objectMapper.readTree(budgetRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(get("/api/budgets/" + budgetId + "/summary")
+                        .param("month", "2026-11")
+                        .header("Authorization", "Bearer " + user.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(300.00))
+                .andExpect(jsonPath("$.status").value("WITHIN_BUDGET"));
+
+        mockMvc.perform(get("/api/budgets/" + budgetId + "/summary")
+                        .param("month", "invalid")
+                        .header("Authorization", "Bearer " + user.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid month format. Expected YYYY-MM"));
     }
 
     private Callable<Throwable> asUserCallable(String email, Callable<Void> action) {

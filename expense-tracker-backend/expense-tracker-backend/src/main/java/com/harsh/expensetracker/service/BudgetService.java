@@ -4,6 +4,7 @@ import com.harsh.expensetracker.dto.BudgetResponse;
 import com.harsh.expensetracker.dto.BudgetSummaryResponse;
 import com.harsh.expensetracker.entity.Budget;
 
+import java.time.YearMonth;
 import java.util.List;
 
 public interface BudgetService {
@@ -19,4 +20,6 @@ public interface BudgetService {
     void deleteBudget(Long id);
 
     BudgetSummaryResponse getBudgetSummary(Long id);
+
+    BudgetSummaryResponse getBudgetSummary(Long id, YearMonth month);
 }

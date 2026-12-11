@@ -11,7 +11,7 @@ import com.harsh.expensetracker.repository.ExpenseRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.BudgetService;
 import com.harsh.expensetracker.service.NotificationService;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
@@ -19,19 +19,48 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Objects;
 
 @Service
-@RequiredArgsConstructor
 public class BudgetServiceImpl implements BudgetService {
 
     private final BudgetRepository budgetRepository;
     private final ExpenseRepository expenseRepository;
     private final UserRepository userRepository;
     private final NotificationService notificationService;
+    private final Clock clock;
+
+    @Autowired
+    public BudgetServiceImpl(
+            BudgetRepository budgetRepository,
+            ExpenseRepository expenseRepository,
+            UserRepository userRepository,
+            NotificationService notificationService) {
+        this(
+                budgetRepository,
+                expenseRepository,
+                userRepository,
+                notificationService,
+                Clock.systemDefaultZone()
+        );
+    }
+
+    BudgetServiceImpl(
+            BudgetRepository budgetRepository,
+            ExpenseRepository expenseRepository,
+            UserRepository userRepository,
+            NotificationService notificationService,
+            Clock clock) {
+        this.budgetRepository = budgetRepository;
+        this.expenseRepository = expenseRepository;
+        this.userRepository = userRepository;
+        this.notificationService = notificationService;
+        this.clock = clock != null ? clock : Clock.systemDefaultZone();
+    }
 
     private User getLoggedInUser() {
 
@@ -143,6 +172,11 @@ public class BudgetServiceImpl implements BudgetService {
 
     @Override
     public BudgetSummaryResponse getBudgetSummary(Long id) {
+        return getBudgetSummary(id, YearMonth.now(clock));
+    }
+
+    @Override
+    public BudgetSummaryResponse getBudgetSummary(Long id, YearMonth month) {
 
         Budget budget = getBudgetEntityById(id);
 
@@ -151,7 +185,7 @@ public class BudgetServiceImpl implements BudgetService {
         String normalizedCategory =
                 BudgetCalculationSupport.normalizeCategory(budget.getCategory());
 
-        YearMonth currentMonth = YearMonth.now();
+        YearMonth currentMonth = month != null ? month : YearMonth.now(clock);
         LocalDate monthStart = currentMonth.atDay(1);
         LocalDate monthEnd = currentMonth.atEndOfMonth();
 

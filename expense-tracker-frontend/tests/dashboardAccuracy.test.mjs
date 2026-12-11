@@ -5,6 +5,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  getBudgetSummary,
+} from "../src/services/budgetService.js";
+import {
   askFinanceQuestion,
   buildInsightsCacheKey,
   getSpendingInsights,
@@ -203,4 +206,28 @@ test("Dashboard explicitly labels all-time vs current-month scopes", () => {
   ]) {
     assert.ok(dashboardSource.includes(label), `Expected label "${label}" in Dashboard.jsx`);
   }
+});
+
+test("budgetService resolves local month by default and preserves explicit month", async () => {
+  const requests = [];
+  const fakeClient = {
+    async get(url, config) {
+      requests.push({ url, params: config?.params });
+      return { data: { status: "WITHIN_BUDGET" } };
+    },
+  };
+
+  await getBudgetSummary(12, undefined, {
+    now: new Date(2026, 11, 1, 0, 30, 0),
+    client: fakeClient,
+  });
+  await getBudgetSummary(12, "2026-10", {
+    now: new Date(2026, 11, 1, 0, 30, 0),
+    client: fakeClient,
+  });
+
+  assert.deepEqual(requests, [
+    { url: "/budgets/12/summary", params: { month: "2026-12" } },
+    { url: "/budgets/12/summary", params: { month: "2026-10" } },
+  ]);
 });

@@ -24,8 +24,11 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 
@@ -289,5 +292,51 @@ class NotificationServiceImplTest {
         assertNotNull(n1.getReadAt());
         assertNotNull(n2.getReadAt());
         verify(notificationRepository).saveAll(List.of(n1, n2));
+    }
+
+    @Test
+    void evaluatesExplicitTargetMonthAndStoresConsistentBudgetPeriod() {
+        Clock utcRolloverClock = Clock.fixed(Instant.parse("2026-11-30T20:00:00Z"), ZoneOffset.UTC);
+        NotificationServiceImpl fixedClockService = new NotificationServiceImpl(
+                notificationRepository,
+                budgetRepository,
+                expenseRepository,
+                userRepository,
+                utcRolloverClock
+        );
+
+        LocalDate decStart = LocalDate.of(2026, 12, 1);
+        LocalDate decEnd = LocalDate.of(2026, 12, 31);
+
+        when(budgetRepository.findByUserAndNormalizedCategory(alice, "Food"))
+                .thenReturn(List.of(foodBudget));
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", decStart, decEnd))
+                .thenReturn(new BigDecimal("4500.00"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.WARNING, "2026-12"))
+                .thenReturn(false);
+
+        fixedClockService.evaluateUserBudgetsForCategory(alice, "Food", YearMonth.of(2026, 12));
+
+        ArgumentCaptor<Notification> decCaptor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository).save(decCaptor.capture());
+        assertEquals("2026-12", decCaptor.getValue().getBudgetPeriod());
+        assertEquals(NotificationType.WARNING, decCaptor.getValue().getType());
+
+        // No-month call still uses clock's current month (2026-11)
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", LocalDate.of(2026, 11, 1), LocalDate.of(2026, 11, 30)))
+                .thenReturn(new BigDecimal("5000.00"));
+        when(notificationRepository.existsByUserAndBudgetIdAndTypeAndBudgetPeriod(
+                alice, 10L, NotificationType.EXCEEDED, "2026-11"))
+                .thenReturn(false);
+
+        fixedClockService.evaluateBudget(foodBudget);
+
+        ArgumentCaptor<Notification> novCaptor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository, times(2)).save(novCaptor.capture());
+        assertEquals("2026-11", novCaptor.getValue().getBudgetPeriod());
+        assertEquals(NotificationType.EXCEEDED, novCaptor.getValue().getType());
     }
 }

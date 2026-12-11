@@ -19,7 +19,11 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 
@@ -27,6 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -224,5 +230,65 @@ class ExpenseServiceImplTest {
         verify(notificationService, times(2)).evaluateUserBudgetsForCategory(user, "food");
 
         assertThrows(IllegalArgumentException.class, () -> expenseService.createExpense(null));
+    }
+
+    @Test
+    void usesExplicitNotificationMonthOnlyWithinUtcRolloverWindowWhenMonthDiffers() {
+        Clock utcRolloverClock = Clock.fixed(Instant.parse("2026-11-30T20:00:00Z"), ZoneOffset.UTC);
+        ExpenseServiceImpl fixedClockService = new ExpenseServiceImpl(
+                expenseRepository,
+                userRepository,
+                notificationService,
+                utcRolloverClock
+        );
+        when(expenseRepository.save(any(Expense.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // Rollover expense (2026-12-01 created at 2026-11-30T20:00:00Z / 01:30 IST): uses explicit 2026-12 overload
+        Expense dec1Create = Expense.builder()
+                .title("Midnight Snack")
+                .amount(new BigDecimal("500.00"))
+                .category("Food")
+                .date(LocalDate.of(2026, 12, 1))
+                .build();
+        fixedClockService.createExpense(dec1Create);
+        verify(notificationService).evaluateUserBudgetsForCategory(user, "Food", YearMonth.of(2026, 12));
+        verify(notificationService, never()).evaluateUserBudgetsForCategory(user, "Food");
+
+        // Rollover update moving expense onto 2026-12-01 also uses explicit 2026-12 overload
+        Expense existingNov = Expense.builder()
+                .id(80L)
+                .user(user)
+                .title("Ride")
+                .amount(new BigDecimal("300.00"))
+                .category("Travel")
+                .date(LocalDate.of(2026, 11, 30))
+                .build();
+        when(expenseRepository.findById(80L)).thenReturn(Optional.of(existingNov));
+        fixedClockService.updateExpense(80L, Expense.builder()
+                .title("Late Ride")
+                .amount(new BigDecimal("350.00"))
+                .category("Travel")
+                .date(LocalDate.of(2026, 12, 1))
+                .build());
+        verify(notificationService).evaluateUserBudgetsForCategory(user, "Travel", YearMonth.of(2026, 12));
+
+        // Same-month expense on 2026-11-30 keeps 2-argument call
+        fixedClockService.createExpense(Expense.builder()
+                .title("Dinner")
+                .amount(new BigDecimal("400.00"))
+                .category("Snacks")
+                .date(LocalDate.of(2026, 11, 30))
+                .build());
+        verify(notificationService).evaluateUserBudgetsForCategory(user, "Snacks");
+
+        // Backdated expense outside +-1 day rollover window must NOT trigger historical month overload
+        fixedClockService.createExpense(Expense.builder()
+                .title("Old Ticket")
+                .amount(new BigDecimal("900.00"))
+                .category("Health")
+                .date(LocalDate.of(2026, 10, 15))
+                .build());
+        verify(notificationService).evaluateUserBudgetsForCategory(user, "Health");
+        verify(notificationService, never()).evaluateUserBudgetsForCategory(eq(user), eq("Health"), any(YearMonth.class));
     }
 }

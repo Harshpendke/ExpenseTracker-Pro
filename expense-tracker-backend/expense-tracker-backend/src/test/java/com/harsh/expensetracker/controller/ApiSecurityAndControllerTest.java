@@ -1,6 +1,7 @@
 package com.harsh.expensetracker.controller;
 
 import com.harsh.expensetracker.config.SecurityConfig;
+import com.harsh.expensetracker.dto.BudgetSummaryResponse;
 import com.harsh.expensetracker.dto.FinanceChatRequest;
 import com.harsh.expensetracker.dto.FinanceChatResponse;
 import com.harsh.expensetracker.dto.SpendingInsightsResponse;
@@ -230,5 +231,51 @@ class ApiSecurityAndControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.aiEnhanced").value(true))
                 .andExpect(jsonPath("$.answer").value("Food is your highest category at ₹3,000."));
+    }
+
+    @Test
+    void validatesOptionalMonthParamOnBudgetSummaryEndpoint() throws Exception {
+        String token = jwtService.generateToken("alice@example.com");
+        when(customUserDetailsService.loadUserByUsername("alice@example.com"))
+                .thenReturn(new User("alice@example.com", "hashed", List.of()));
+
+        when(budgetService.getBudgetSummary(10L))
+                .thenReturn(BudgetSummaryResponse.builder()
+                        .category("Food")
+                        .budget(new BigDecimal("5000.00"))
+                        .spent(new BigDecimal("1500.00"))
+                        .remaining(new BigDecimal("3500.00"))
+                        .percentageUsed(new BigDecimal("30.00"))
+                        .status("WITHIN_BUDGET")
+                        .build());
+
+        when(budgetService.getBudgetSummary(10L, YearMonth.of(2026, 11)))
+                .thenReturn(BudgetSummaryResponse.builder()
+                        .category("Food")
+                        .budget(new BigDecimal("5000.00"))
+                        .spent(new BigDecimal("4200.00"))
+                        .remaining(new BigDecimal("800.00"))
+                        .percentageUsed(new BigDecimal("84.00"))
+                        .status("WARNING")
+                        .build());
+
+        mockMvc.perform(get("/api/budgets/10/summary")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(1500.00))
+                .andExpect(jsonPath("$.status").value("WITHIN_BUDGET"));
+
+        mockMvc.perform(get("/api/budgets/10/summary")
+                        .param("month", "2026-11")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spent").value(4200.00))
+                .andExpect(jsonPath("$.status").value("WARNING"));
+
+        mockMvc.perform(get("/api/budgets/10/summary")
+                        .param("month", "bad-month")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid month format. Expected YYYY-MM"));
     }
 }

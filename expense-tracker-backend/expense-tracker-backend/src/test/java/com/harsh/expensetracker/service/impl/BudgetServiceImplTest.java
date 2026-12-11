@@ -22,8 +22,11 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 
@@ -289,5 +292,39 @@ class BudgetServiceImplTest {
 
         assertThrows(ResourceNotFoundException.class, () -> budgetService.getBudgetById(99L));
         assertThrows(ResourceNotFoundException.class, () -> budgetService.deleteBudget(99L));
+    }
+
+    @Test
+    void calculatesSummaryForExplicitMonthAndPreservesDefaultClockMonth() {
+        Clock utcRolloverClock = Clock.fixed(Instant.parse("2026-11-30T20:00:00Z"), ZoneOffset.UTC);
+        BudgetServiceImpl fixedClockService = new BudgetServiceImpl(
+                budgetRepository,
+                expenseRepository,
+                userRepository,
+                notificationService,
+                utcRolloverClock
+        );
+
+        Budget budget = Budget.builder()
+                .id(10L)
+                .user(alice)
+                .category("Food")
+                .amount(new BigDecimal("5000.00"))
+                .build();
+        when(budgetRepository.findById(10L)).thenReturn(Optional.of(budget));
+
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31)))
+                .thenReturn(new BigDecimal("4200.00"));
+        BudgetSummaryResponse decExplicit = fixedClockService.getBudgetSummary(10L, YearMonth.of(2026, 12));
+        assertEquals(new BigDecimal("4200.00"), decExplicit.getSpent());
+        assertEquals("WARNING", decExplicit.getStatus());
+
+        when(expenseRepository.sumAmountByUserAndNormalizedCategoryAndDateBetween(
+                alice, "Food", LocalDate.of(2026, 11, 1), LocalDate.of(2026, 11, 30)))
+                .thenReturn(new BigDecimal("1000.00"));
+        BudgetSummaryResponse serverDefaultNov = fixedClockService.getBudgetSummary(10L);
+        assertEquals(new BigDecimal("1000.00"), serverDefaultNov.getSpent());
+        assertEquals("WITHIN_BUDGET", serverDefaultNov.getStatus());
     }
 }

@@ -8,21 +8,50 @@ import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.ExpenseService;
 import com.harsh.expensetracker.service.NotificationService;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 @Service
-@RequiredArgsConstructor
 public class ExpenseServiceImpl implements ExpenseService {
 
     private final ExpenseRepository expenseRepository;
     private final UserRepository userRepository;
     private final NotificationService notificationService;
+    private final Clock clock;
+
+    @Autowired
+    public ExpenseServiceImpl(
+            ExpenseRepository expenseRepository,
+            UserRepository userRepository,
+            NotificationService notificationService) {
+        this(
+                expenseRepository,
+                userRepository,
+                notificationService,
+                Clock.systemDefaultZone()
+        );
+    }
+
+    ExpenseServiceImpl(
+            ExpenseRepository expenseRepository,
+            UserRepository userRepository,
+            NotificationService notificationService,
+            Clock clock) {
+        this.expenseRepository = expenseRepository;
+        this.userRepository = userRepository;
+        this.notificationService = notificationService;
+        this.clock = clock != null ? clock : Clock.systemDefaultZone();
+    }
 
     private User getLoggedInUser() {
 
@@ -98,9 +127,10 @@ public class ExpenseServiceImpl implements ExpenseService {
         Expense savedExpense =
                 expenseRepository.save(expense);
 
-        notificationService.evaluateUserBudgetsForCategory(
+        evaluateBudgetsForExpense(
                 user,
-                savedExpense.getCategory()
+                savedExpense.getCategory(),
+                savedExpense.getDate()
         );
 
         return toResponse(savedExpense);
@@ -118,6 +148,7 @@ public class ExpenseServiceImpl implements ExpenseService {
         Expense existing = getExpenseByIdEntity(id);
         User user = existing.getUser();
         String previousCategory = existing.getCategory();
+        LocalDate previousDate = existing.getDate();
         String normalizedCategory =
                 BudgetCalculationSupport.normalizeCategory(expense.getCategory());
 
@@ -130,22 +161,41 @@ public class ExpenseServiceImpl implements ExpenseService {
         Expense updatedExpense =
                 expenseRepository.save(existing);
 
-        notificationService.evaluateUserBudgetsForCategory(
+        evaluateBudgetsForExpense(
                 user,
-                updatedExpense.getCategory()
+                updatedExpense.getCategory(),
+                updatedExpense.getDate()
         );
         String previousKey =
                 BudgetCalculationSupport.normalizeCategoryKey(previousCategory);
         String updatedKey =
                 BudgetCalculationSupport.normalizeCategoryKey(updatedExpense.getCategory());
         if (!previousKey.isEmpty() && !previousKey.equals(updatedKey)) {
-            notificationService.evaluateUserBudgetsForCategory(
+            evaluateBudgetsForExpense(
                     user,
-                    previousCategory
+                    previousCategory,
+                    previousDate
             );
         }
 
         return toResponse(updatedExpense);
+    }
+
+    private void evaluateBudgetsForExpense(
+            User user,
+            String category,
+            LocalDate expenseDate) {
+        if (expenseDate != null) {
+            LocalDate utcToday = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+            long dayDiff = Math.abs(ChronoUnit.DAYS.between(utcToday, expenseDate));
+            YearMonth serverCurrentMonth = YearMonth.now(clock);
+            YearMonth expenseMonth = YearMonth.from(expenseDate);
+            if (dayDiff <= 1 && !expenseMonth.equals(serverCurrentMonth)) {
+                notificationService.evaluateUserBudgetsForCategory(user, category, expenseMonth);
+                return;
+            }
+        }
+        notificationService.evaluateUserBudgetsForCategory(user, category);
     }
 
     @Override
