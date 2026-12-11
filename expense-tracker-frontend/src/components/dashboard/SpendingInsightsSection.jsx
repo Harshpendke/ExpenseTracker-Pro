@@ -20,9 +20,10 @@ function formatMonthLabel(monthValue) {
 
 function formatSignedPercent(value) {
   const num = Number(value);
-  if (Number.isNaN(num)) return "0%";
-  const prefix = num > 0 ? "+" : "";
-  return `${prefix}${num.toFixed(1).replace(/\.0$/, "")}%`;
+  if (!Number.isFinite(num)) return "0%";
+  const normalized = Math.abs(num) < 0.005 ? 0 : num;
+  const prefix = normalized > 0 ? "+" : "";
+  return `${prefix}${normalized.toFixed(2).replace(/\.?0+$/, "")}%`;
 }
 
 function ComparisonSummary({ comparison }) {
@@ -56,8 +57,11 @@ function ComparisonSummary({ comparison }) {
     <>
       <div className="insights-inline-stat">
         <span className="value" style={{ fontSize: 24 }}>
-          {changeAmount >= 0 ? "+" : "-"}
-          {formatCurrency(Math.abs(changeAmount))}
+          {(() => {
+            const paise = Math.round(Number(changeAmount || 0) * 100);
+            if (paise === 0) return formatCurrency(0);
+            return `${paise > 0 ? "+" : "-"}${formatCurrency(Math.abs(paise) / 100)}`;
+          })()}
         </span>
         {changePct != null && (
           <span className={`badge ${badgeClass}`}>

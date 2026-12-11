@@ -142,6 +142,24 @@ class ApiSecurityAndControllerTest {
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.aiEnhanced").value(true));
+
+        YearMonth currentMonth = YearMonth.now();
+        when(spendingInsightsService.getSpendingInsights(currentMonth))
+                .thenReturn(SpendingInsightsResponse.builder()
+                        .analysisEngine("EXPLAINABLE_RULE_BASED")
+                        .month(currentMonth.toString())
+                        .hasExpenses(false)
+                        .totalMonthlySpending(BigDecimal.ZERO)
+                        .potentialMonthlySavings(BigDecimal.ZERO)
+                        .categoryAnalysis(List.of())
+                        .recommendations(List.of())
+                        .savingsOpportunities(List.of())
+                        .build());
+
+        mockMvc.perform(get("/api/insights/spending")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.month").value(currentMonth.toString()));
     }
 
     @Test

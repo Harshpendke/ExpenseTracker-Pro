@@ -151,13 +151,25 @@ class ExpenseServiceImplTest {
                 .date(LocalDate.now())
                 .build();
 
-        when(expenseRepository.findByUser(user)).thenReturn(List.of(own));
+        Expense secondSameDate = Expense.builder()
+                .id(15L)
+                .title("Coffee")
+                .amount(new BigDecimal("80.00"))
+                .category("Food")
+                .date(own.getDate())
+                .user(user)
+                .build();
+
+        when(expenseRepository.findByUserOrderByDateDescIdDesc(user)).thenReturn(List.of(secondSameDate, own));
         when(expenseRepository.findById(11L)).thenReturn(Optional.of(own));
         when(expenseRepository.findById(12L)).thenReturn(Optional.of(others));
 
         List<ExpenseResponse> all = expenseService.getAllExpenses();
-        assertEquals(1, all.size());
-        assertEquals("Groceries", all.get(0).getTitle());
+        assertEquals(2, all.size());
+        assertEquals(15L, all.get(0).getId());
+        assertEquals("Coffee", all.get(0).getTitle());
+        assertEquals(11L, all.get(1).getId());
+        assertEquals("Groceries", all.get(1).getTitle());
 
         ExpenseResponse found = expenseService.getExpenseById(11L);
         assertEquals(11L, found.getId());

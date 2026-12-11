@@ -13,10 +13,16 @@ import {
   invalidateSpendingInsightsCache,
 } from "../services/insightsService";
 import {
+  aggregateExpensesByCategory,
   categoryColor,
+  computeDashboardPartialLoad,
   formatCurrency,
   formatDate,
   getErrorMessage,
+  normalizeCategoryDisplay,
+  sortRecentExpenses,
+  sumExpensesAmount,
+  toPaise,
 } from "../utils/format";
 
 function Dashboard() {
@@ -27,6 +33,12 @@ function Dashboard() {
   const [groups, setGroups] = useState([]);
   const [sharedExpenses, setSharedExpenses] = useState([]);
   const [settlements, setSettlements] = useState([]);
+  const [expensesFailed, setExpensesFailed] = useState(false);
+  const [budgetsFailed, setBudgetsFailed] = useState(false);
+  const [groupsFailed, setGroupsFailed] = useState(false);
+  const [sharedExpensesFailed, setSharedExpensesFailed] = useState(false);
+  const [settlementsFailed, setSettlementsFailed] = useState(false);
+  const [partialWarnings, setPartialWarnings] = useState([]);
   const [insights, setInsights] = useState(null);
   const [insightsLoading, setInsightsLoading] = useState(true);
   const [insightsError, setInsightsError] = useState("");
@@ -61,54 +73,69 @@ function Dashboard() {
     const reqId = ++coreReqIdRef.current;
     setLoading(true);
     setError("");
+    setPartialWarnings([]);
+    setExpensesFailed(false);
+    setBudgetsFailed(false);
+    setGroupsFailed(false);
+    setSharedExpensesFailed(false);
+    setSettlementsFailed(false);
 
     try {
-      const [expenseRes, budgetRes, groupRes] = await Promise.all([
+      const [expenseRes, budgetRes, groupRes] = await Promise.allSettled([
         getExpenses(),
         getBudgets(),
         getGroups(),
       ]);
       if (reqId !== coreReqIdRef.current) return;
 
-      const expenseList = expenseRes.data || [];
-      const budgetList = budgetRes.data || [];
-      const groupList = groupRes.data || [];
+      const nextExpensesFailed = expenseRes.status === "rejected";
+      const nextBudgetsFailed = budgetRes.status === "rejected";
+      const nextGroupsFailed = groupRes.status === "rejected";
+
+      if (nextExpensesFailed && nextBudgetsFailed && nextGroupsFailed) {
+        throw expenseRes.reason;
+      }
+
+      const expenseList =
+        expenseRes.status === "fulfilled" ? expenseRes.value.data || [] : [];
+      const budgetList =
+        budgetRes.status === "fulfilled" ? budgetRes.value.data || [] : [];
+      const groupList =
+        groupRes.status === "fulfilled" ? groupRes.value.data || [] : [];
 
       setExpenses(expenseList);
       setGroups(groupList);
+      setExpensesFailed(nextExpensesFailed);
+      setBudgetsFailed(nextBudgetsFailed);
+      setGroupsFailed(nextGroupsFailed);
 
-      const [summaries, groupDetails] = await Promise.all([
-        Promise.all(
-          budgetList.map(async (budget) => {
-            const summary = await getBudgetSummary(budget.id);
-            return { id: budget.id, ...summary.data };
-          })
-        ),
-        Promise.all(
-          groupList.map(async (group) => {
-            const [expenseResult, settlementResult] = await Promise.allSettled([
-              getGroupExpenses(group.id),
-              getGroupSettlements(group.id),
-            ]);
-
-            return {
-              expenses:
-                expenseResult.status === "fulfilled"
-                  ? expenseResult.value.data || []
-                  : [],
-              settlements:
-                settlementResult.status === "fulfilled"
-                  ? settlementResult.value.data || []
-                  : [],
-            };
-          })
-        ),
-      ]);
+      const [budgetSummaryResults, groupExpenseResults, settlementResults] =
+        await Promise.all([
+          Promise.allSettled(budgetList.map((budget) => getBudgetSummary(budget.id))),
+          Promise.allSettled(groupList.map((group) => getGroupExpenses(group.id))),
+          Promise.allSettled(groupList.map((group) => getGroupSettlements(group.id))),
+        ]);
       if (reqId !== coreReqIdRef.current) return;
 
-      setBudgetSummaries(summaries);
-      setSharedExpenses(groupDetails.flatMap((item) => item.expenses));
-      setSettlements(groupDetails.flatMap((item) => item.settlements));
+      const partial = computeDashboardPartialLoad({
+        expensesFailed: nextExpensesFailed,
+        budgets: budgetList,
+        budgetSummaryResults,
+        budgetsFailed: nextBudgetsFailed,
+        groups: groupList,
+        groupExpenseResults,
+        settlementResults,
+        groupsFailed: nextGroupsFailed,
+      });
+
+      setBudgetSummaries(partial.budgetSummaries);
+      setSharedExpenses(partial.groupsWithDetails.flatMap((item) => item.expenses));
+      setSettlements(
+        partial.groupsWithDetails.flatMap((item) => item.settlements || [])
+      );
+      setSharedExpensesFailed(partial.sharedExpensesFailed);
+      setSettlementsFailed(partial.settlementsFailed);
+      setPartialWarnings(partial.partialWarnings);
     } catch (err) {
       if (reqId !== coreReqIdRef.current) return;
       setError(getErrorMessage(err, "Failed to load dashboard"));
@@ -134,24 +161,15 @@ function Dashboard() {
       window.removeEventListener("et:financial-data-changed", handleFinancialChange);
   }, [loadInsights]);
 
-  const totalSpending = useMemo(
-    () => expenses.reduce((sum, item) => sum + Number(item.amount || 0), 0),
+  const totalSpending = useMemo(() => sumExpensesAmount(expenses), [expenses]);
+
+  const byCategory = useMemo(
+    () => aggregateExpensesByCategory(expenses),
     [expenses]
   );
 
-  const byCategory = useMemo(() => {
-    const map = {};
-    expenses.forEach((item) => {
-      const key = item.category || "Uncategorized";
-      map[key] = (map[key] || 0) + Number(item.amount || 0);
-    });
-    return Object.entries(map).sort((a, b) => b[1] - a[1]);
-  }, [expenses]);
-
-  const maxCategory = byCategory[0]?.[1] || 1;
-  const recent = [...expenses]
-    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
-    .slice(0, 5);
+  const maxCategoryPaise = Math.max(toPaise(byCategory[0]?.[1] || 0), 1);
+  const recent = useMemo(() => sortRecentExpenses(expenses, 5), [expenses]);
 
   if (loading) {
     return (
@@ -178,22 +196,41 @@ function Dashboard() {
         </div>
       </div>
 
+      {partialWarnings.length > 0 && (
+        <div
+          className="alert"
+          role="status"
+          style={{
+            background: "var(--warning-soft)",
+            color: "var(--warning)",
+            borderColor: "var(--warning)",
+            marginBottom: 16,
+          }}
+        >
+          <strong>Partial data warning:</strong> {partialWarnings.join(" ")}
+        </div>
+      )}
+
       <section className="grid grid-4">
         <article className="card stat">
-          <div className="label">Total spending</div>
-          <div className="value">{formatCurrency(totalSpending)}</div>
+          <div className="label">All-time spending</div>
+          <div className="value">
+            {expensesFailed ? "—" : formatCurrency(totalSpending)}
+          </div>
         </article>
         <article className="card stat">
-          <div className="label">Expenses</div>
-          <div className="value">{expenses.length}</div>
+          <div className="label">All-time expenses</div>
+          <div className="value">{expensesFailed ? "—" : expenses.length}</div>
         </article>
         <article className="card stat">
           <div className="label">Groups</div>
-          <div className="value">{groups.length}</div>
+          <div className="value">{groupsFailed ? "—" : groups.length}</div>
         </article>
         <article className="card stat">
-          <div className="label">Shared expenses</div>
-          <div className="value">{sharedExpenses.length}</div>
+          <div className="label">All-time shared expenses</div>
+          <div className="value">
+            {groupsFailed || sharedExpensesFailed ? "—" : sharedExpenses.length}
+          </div>
         </article>
       </section>
 
@@ -209,8 +246,10 @@ function Dashboard() {
 
       <section className="grid grid-2">
         <article className="card">
-          <h3 className="section-title">Spending by category</h3>
-          {byCategory.length === 0 ? (
+          <h3 className="section-title">All-time spending by category</h3>
+          {expensesFailed ? (
+            <p className="muted">All-time category spending could not be loaded.</p>
+          ) : byCategory.length === 0 ? (
             <EmptyState
               title="No spending yet"
               message="Add expenses to see category totals."
@@ -222,7 +261,7 @@ function Dashboard() {
                 <div className="chart-bar">
                   <span
                     style={{
-                      width: `${(amount / maxCategory) * 100}%`,
+                      width: `${Math.min(100, (toPaise(amount) / maxCategoryPaise) * 100)}%`,
                       background: categoryColor(category),
                     }}
                   />
@@ -234,14 +273,29 @@ function Dashboard() {
         </article>
 
         <article className="card">
-          <h3 className="section-title">Budget status</h3>
-          {budgetSummaries.length === 0 ? (
+          <h3 className="section-title">Current-month budget status</h3>
+          {budgetsFailed ? (
+            <p className="muted">Current-month budgets could not be loaded.</p>
+          ) : budgetSummaries.length === 0 ? (
             <EmptyState
               title="No budgets"
               message="Create a budget to track category limits."
             />
           ) : (
             budgetSummaries.map((summary) => {
+              if (summary.failed) {
+                return (
+                  <div key={summary.id} style={{ marginBottom: 16 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong>{summary.category}</strong>
+                      <span className="badge badge-warn">UNAVAILABLE</span>
+                    </div>
+                    <p className="muted" style={{ marginTop: 6 }}>
+                      Current-month summary unavailable.
+                    </p>
+                  </div>
+                );
+              }
               const pct = Math.min(Number(summary.percentageUsed || 0), 100);
               const tone =
                 summary.status === "EXCEEDED"
@@ -286,7 +340,9 @@ function Dashboard() {
               View all
             </Link>
           </div>
-          {recent.length === 0 ? (
+          {expensesFailed ? (
+            <p className="muted">Recent expenses could not be loaded.</p>
+          ) : recent.length === 0 ? (
             <EmptyState title="No expenses" message="Your latest expenses will appear here." />
           ) : (
             recent.map((expense) => (
@@ -294,7 +350,7 @@ function Dashboard() {
                 <div>
                   <strong>{expense.title}</strong>
                   <p className="muted">
-                    {expense.category || "Uncategorized"} · {formatDate(expense.date)}
+                    {normalizeCategoryDisplay(expense.category)} · {formatDate(expense.date)}
                   </p>
                 </div>
                 <strong>{formatCurrency(expense.amount)}</strong>
@@ -305,7 +361,9 @@ function Dashboard() {
 
         <article className="card">
           <h3 className="section-title">Groups & settlements</h3>
-          {groups.length === 0 ? (
+          {groupsFailed ? (
+            <p className="muted">Shared groups could not be loaded.</p>
+          ) : groups.length === 0 ? (
             <EmptyState title="No groups" message="Create a group to split shared costs." />
           ) : (
             groups.slice(0, 4).map((group) => (
@@ -320,14 +378,23 @@ function Dashboard() {
           )}
           <div style={{ marginTop: 18 }}>
             <h4 style={{ marginBottom: 8 }}>Settlement snapshot</h4>
-            {settlements.length === 0 ? (
+            {groupsFailed || (settlementsFailed && settlements.length === 0) ? (
+              <p className="muted">Settlement snapshot could not be loaded.</p>
+            ) : settlements.length === 0 ? (
               <p className="muted">No settlements available from the backend yet.</p>
             ) : (
-              settlements.slice(0, 5).map((item, index) => (
-                <p key={`${item.fromUser}-${item.toUser}-${index}`}>
-                  {item.fromUser} owes {item.toUser} {formatCurrency(item.amount)}
-                </p>
-              ))
+              <>
+                {settlements.slice(0, 5).map((item, index) => (
+                  <p key={`${item.fromUser}-${item.toUser}-${index}`}>
+                    {item.fromUser} owes {item.toUser} {formatCurrency(item.amount)}
+                  </p>
+                ))}
+                {settlementsFailed && (
+                  <p className="muted">
+                    Some group settlements could not be loaded.
+                  </p>
+                )}
+              </>
             )}
           </div>
         </article>

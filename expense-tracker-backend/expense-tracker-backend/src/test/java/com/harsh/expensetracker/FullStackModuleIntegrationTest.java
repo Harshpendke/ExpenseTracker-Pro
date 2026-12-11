@@ -1593,6 +1593,43 @@ class FullStackModuleIntegrationTest {
                 .andExpect(status().isNotFound());
     }
 
+    @Test
+    void sameDateExpenseOrderingAndExplicitInsightsMonthBackwardCompatibility() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession user = registerAndLogin("Dashboard User", "dash.m4." + suffix + "@example.com", "Pass123!");
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + user.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"First Breakfast\",\"amount\":120.00,\"category\":\"Food\",\"date\":\"2026-11-15\"}"))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/expenses")
+                        .header("Authorization", "Bearer " + user.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"Second Dinner\",\"amount\":180.00,\"category\":\"Food\",\"date\":\"2026-11-15\"}"))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/expenses")
+                        .header("Authorization", "Bearer " + user.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].title").value("Second Dinner"))
+                .andExpect(jsonPath("$[1].title").value("First Breakfast"));
+
+        mockMvc.perform(get("/api/insights/spending")
+                        .param("month", "2026-11")
+                        .header("Authorization", "Bearer " + user.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.month").value("2026-11"))
+                .andExpect(jsonPath("$.totalMonthlySpending").value(300.00));
+
+        mockMvc.perform(get("/api/insights/spending")
+                        .header("Authorization", "Bearer " + user.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.month").value(java.time.YearMonth.now().toString()));
+    }
+
     private Callable<Throwable> asUserCallable(String email, Callable<Void> action) {
         return () -> {
             SecurityContextHolder.getContext().setAuthentication(

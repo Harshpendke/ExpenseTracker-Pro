@@ -59,7 +59,7 @@ public class ExpenseServiceImpl implements ExpenseService {
 
         User user = getLoggedInUser();
 
-        return expenseRepository.findByUser(user)
+        return expenseRepository.findByUserOrderByDateDescIdDesc(user)
                 .stream()
                 .map(this::toResponse)
                 .toList();

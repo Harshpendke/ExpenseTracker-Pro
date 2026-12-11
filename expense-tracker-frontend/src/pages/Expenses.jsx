@@ -11,7 +11,13 @@ import {
   getExpenses,
   updateExpense,
 } from "../services/expenseService";
-import { formatCurrency, formatDate, getErrorMessage } from "../utils/format";
+import {
+  formatCurrency,
+  formatDate,
+  getErrorMessage,
+  normalizeCategoryDisplay,
+  normalizeCategoryKey,
+} from "../utils/format";
 
 const emptyForm = {
   title: "",
@@ -54,15 +60,33 @@ function Expenses() {
   }, []);
 
   const categories = useMemo(() => {
-    return [...new Set(expenses.map((item) => item.category).filter(Boolean))];
+    const map = new Map();
+    expenses.forEach((item) => {
+      const display = normalizeCategoryDisplay(item?.category);
+      const key = display.toLowerCase();
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, display);
+      } else if (
+        existing === existing.toLowerCase() &&
+        display !== display.toLowerCase()
+      ) {
+        map.set(key, display);
+      }
+    });
+    return Array.from(map.entries())
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
   }, [expenses]);
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     return expenses.filter((item) => {
+      const normalizedKey = normalizeCategoryKey(item?.category);
       const matchesCategory =
-        category === "all" || item.category === category;
-      const haystack = `${item.title} ${item.description || ""} ${item.category || ""}`.toLowerCase();
+        category === "all" || normalizedKey === category;
+      const normalizedDisplay = normalizeCategoryDisplay(item?.category);
+      const haystack = `${item.title} ${item.description || ""} ${normalizedDisplay}`.toLowerCase();
       const matchesSearch = !term || haystack.includes(term);
       return matchesCategory && matchesSearch;
     });
@@ -162,8 +186,8 @@ function Expenses() {
         >
           <option value="all">All categories</option>
           {categories.map((item) => (
-            <option key={item} value={item}>
-              {item}
+            <option key={item.key} value={item.key}>
+              {item.label}
             </option>
           ))}
         </select>
@@ -197,7 +221,7 @@ function Expenses() {
                   <tr key={expense.id}>
                     <td>{expense.title}</td>
                     <td>{formatCurrency(expense.amount)}</td>
-                    <td>{expense.category || "—"}</td>
+                    <td>{normalizeCategoryDisplay(expense.category)}</td>
                     <td>{expense.description || "—"}</td>
                     <td>{formatDate(expense.date)}</td>
                     <td>
