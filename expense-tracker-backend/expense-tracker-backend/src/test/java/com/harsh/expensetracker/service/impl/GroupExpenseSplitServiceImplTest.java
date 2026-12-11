@@ -148,9 +148,7 @@ class GroupExpenseSplitServiceImplTest {
         authenticate(creator);
         when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
         when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
-        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
         when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
-        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(true);
 
         GroupExpenseSplit paidMemberSplit = GroupExpenseSplit.builder()
                 .id(31L)
@@ -161,10 +159,93 @@ class GroupExpenseSplitServiceImplTest {
                 .build();
         when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(paidMemberSplit));
 
-        assertThrows(IllegalArgumentException.class, () ->
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
                 splitService.saveDistribution(10L, 20L, List.of(
                         share(1L, "500.00"),
                         share(2L, "500.00")
+                )));
+        assertEquals("Paid shares cannot be changed", ex.getMessage());
+    }
+
+    @Test
+    void preservesUnchangedPaidShareOfFormerMemberAndRedistributesActiveUnpaidShares() {
+        authenticate(creator);
+        User activeThird = User.builder().id(3L).fullName("Third").email("third@example.com").role(Role.USER).build();
+
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(userRepository.findById(3L)).thenReturn(Optional.of(activeThird));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+        when(memberRepository.existsByGroupAndUser(group, activeThird)).thenReturn(true);
+
+        GroupExpenseSplit paidFormerMemberSplit = GroupExpenseSplit.builder()
+                .id(31L)
+                .groupExpense(expense)
+                .user(member)
+                .shareAmount(new BigDecimal("600.00"))
+                .paymentStatus(SplitPaymentStatus.PAID)
+                .build();
+        GroupExpenseSplit unpaidCreatorSplit = GroupExpenseSplit.builder()
+                .id(32L)
+                .groupExpense(expense)
+                .user(creator)
+                .shareAmount(new BigDecimal("400.00"))
+                .paymentStatus(SplitPaymentStatus.UNPAID)
+                .build();
+
+        when(splitRepository.findByGroupExpense(expense))
+                .thenReturn(List.of(paidFormerMemberSplit, unpaidCreatorSplit));
+        when(paymentRepository.findBySplitAndStatus(any(), any())).thenReturn(List.of());
+        when(splitRepository.save(any(GroupExpenseSplit.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        List<GroupExpenseSplit> result = splitService.saveDistribution(10L, 20L, List.of(
+                share(2L, "600.00"),
+                share(1L, "100.00"),
+                share(3L, "300.00")
+        ));
+
+        assertEquals(new BigDecimal("600.00"), paidFormerMemberSplit.getShareAmount());
+        assertEquals(new BigDecimal("100.00"), unpaidCreatorSplit.getShareAmount());
+        assertFalse(result.isEmpty());
+        verify(splitRepository, times(2)).save(any(GroupExpenseSplit.class));
+        verify(splitRepository).flush();
+    }
+
+    @Test
+    void rejectsRemovingOrModifyingFormerMemberPaidShareAndAddingNewShareForFormerMember() {
+        authenticate(creator);
+        when(expenseRepository.findById(20L)).thenReturn(Optional.of(expense));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(creator));
+        when(memberRepository.existsByGroupAndUser(group, creator)).thenReturn(false);
+
+        GroupExpenseSplit paidFormerMemberSplit = GroupExpenseSplit.builder()
+                .id(31L)
+                .groupExpense(expense)
+                .user(member)
+                .shareAmount(new BigDecimal("600.00"))
+                .paymentStatus(SplitPaymentStatus.PAID)
+                .build();
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of(paidFormerMemberSplit));
+
+        IllegalArgumentException removeEx = assertThrows(IllegalArgumentException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(share(1L, "1000.00"))));
+        assertEquals("Paid shares cannot be removed", removeEx.getMessage());
+
+        IllegalArgumentException modifyEx = assertThrows(IllegalArgumentException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(
+                        share(1L, "500.00"),
+                        share(2L, "500.00")
+                )));
+        assertEquals("Paid shares cannot be changed", modifyEx.getMessage());
+
+        // New share for former/non-member remains rejected
+        when(splitRepository.findByGroupExpense(expense)).thenReturn(List.of());
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        when(memberRepository.existsByGroupAndUser(group, member)).thenReturn(false);
+        assertThrows(ResourceNotFoundException.class, () ->
+                splitService.saveDistribution(10L, 20L, List.of(
+                        share(1L, "400.00"),
+                        share(2L, "600.00")
                 )));
     }
 

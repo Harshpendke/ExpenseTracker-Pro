@@ -3,18 +3,23 @@ package com.harsh.expensetracker.service.impl;
 import com.harsh.expensetracker.dto.GroupMemberResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupMember;
+import com.harsh.expensetracker.entity.PaymentStatus;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.AccessDeniedException;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import com.harsh.expensetracker.service.GroupMemberService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -24,6 +29,8 @@ public class GroupMemberServiceImpl implements GroupMemberService {
 
     private final GroupMemberRepository groupMemberRepository;
     private final ExpenseGroupRepository expenseGroupRepository;
+    private final GroupExpenseSplitRepository groupExpenseSplitRepository;
+    private final SplitPaymentRepository splitPaymentRepository;
     private final UserRepository userRepository;
 
     private User getLoggedInUser() {
@@ -180,6 +187,7 @@ public class GroupMemberServiceImpl implements GroupMemberService {
     }
 
     @Override
+    @Transactional
     public void removeMember(
             Long groupId,
             Long userId) {
@@ -232,6 +240,30 @@ public class GroupMemberServiceImpl implements GroupMemberService {
                         .orElseThrow(() ->
                                 new ResourceNotFoundException(
                                         "Group member not found"));
+
+        if (splitPaymentRepository.existsForGroupAndParticipantAndStatus(
+                groupId,
+                userToRemove,
+                PaymentStatus.PENDING)) {
+            throw new IllegalArgumentException(
+                    "Cannot remove member with pending payment requests in this group");
+        }
+
+        if (groupExpenseSplitRepository.existsUnpaidNonSelfShareForUser(
+                group,
+                userToRemove,
+                SplitPaymentStatus.UNPAID)) {
+            throw new IllegalArgumentException(
+                    "Cannot remove member with unpaid expense shares in this group");
+        }
+
+        if (groupExpenseSplitRepository.existsUnpaidReceivableForPayer(
+                group,
+                userToRemove,
+                SplitPaymentStatus.UNPAID)) {
+            throw new IllegalArgumentException(
+                    "Cannot remove member while other members owe unpaid shares on their expenses");
+        }
 
         groupMemberRepository.delete(member);
     }

@@ -636,6 +636,177 @@ class FullStackModuleIntegrationTest {
                 .andExpect(status().isNoContent());
     }
 
+    @Test
+    void groupMemberRemovalSelfLeaveGuardsAndFormerMemberPaidSharePreservation() throws Exception {
+        String suffix = String.valueOf(System.nanoTime());
+        AuthSession creator = registerAndLogin("Member Guard Creator", "mguard.creator." + suffix + "@example.com", "Pass123!");
+        AuthSession alice = registerAndLogin("Member Guard Alice", "mguard.alice." + suffix + "@example.com", "Pass123!");
+        AuthSession bob = registerAndLogin("Member Guard Bob", "mguard.bob." + suffix + "@example.com", "Pass123!");
+
+        MvcResult groupRes = mockMvc.perform(post("/api/groups")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Removal Integrity Trip\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long groupId = objectMapper.readTree(groupRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(post("/api/groups/" + groupId + "/members")
+                        .param("email", "mguard.alice." + suffix + "@example.com")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+        mockMvc.perform(post("/api/groups/" + groupId + "/members")
+                        .param("email", "mguard.bob." + suffix + "@example.com")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+
+        // Expense 1 (1000.00 paid by creator): creator=200, alice=500, bob=300
+        MvcResult exp1Res = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Villa Stay\",\"amount\":1000.00,\"category\":\"Stay\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expense1Id = objectMapper.readTree(exp1Res.getResponse().getContentAsString()).get("id").asLong();
+
+        MvcResult exp1SplitsRes = mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":200.00},{\"userId\":%d,\"shareAmount\":500.00},{\"userId\":%d,\"shareAmount\":300.00}]}",
+                                creator.userId(), alice.userId(), bob.userId())))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        long aliceSplitId = -1;
+        long bobSplitId = -1;
+        for (JsonNode s : objectMapper.readTree(exp1SplitsRes.getResponse().getContentAsString())) {
+            long uid = s.get("user").get("id").asLong();
+            if (uid == alice.userId()) aliceSplitId = s.get("id").asLong();
+            if (uid == bob.userId()) bobSplitId = s.get("id").asLong();
+        }
+        assertTrue(aliceSplitId > 0);
+        assertTrue(bobSplitId > 0);
+
+        // Unpaid share blocks both creator removal and self-leave
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + alice.userId())
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member with unpaid expense shares in this group"));
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + alice.userId())
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member with unpaid expense shares in this group"));
+
+        // Pending payment blocks both payer and creator removal
+        MvcResult alicePayReqRes = mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits/" + aliceSplitId + "/payment-requests")
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long alicePaymentId = objectMapper.readTree(alicePayReqRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + alice.userId())
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member with pending payment requests in this group"));
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + alice.userId())
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member with pending payment requests in this group"));
+
+        // Confirm Alice's payment so Alice is completely settled
+        mockMvc.perform(post("/api/groups/" + groupId + "/payments/" + alicePaymentId + "/confirm")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isOk());
+
+        // Expense 2 (400.00 paid by bob): creator=250, bob=150 (self-split), alice=0.00 (zero-value share)
+        MvcResult exp2Res = mockMvc.perform(post("/api/groups/" + groupId + "/expenses")
+                        .header("Authorization", "Bearer " + bob.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"title\":\"Cab\",\"amount\":400.00,\"category\":\"Travel\",\"date\":\"%s\"}",
+                                LocalDate.now())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long expense2Id = objectMapper.readTree(exp2Res.getResponse().getContentAsString()).get("id").asLong();
+
+        MvcResult exp2SplitsRes = mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expense2Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":250.00},{\"userId\":%d,\"shareAmount\":150.00},{\"userId\":%d,\"shareAmount\":0.00}]}",
+                                creator.userId(), bob.userId(), alice.userId())))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        long creatorOnExp2SplitId = -1;
+        for (JsonNode s : objectMapper.readTree(exp2SplitsRes.getResponse().getContentAsString())) {
+            if (s.get("user").get("id").asLong() == creator.userId()) {
+                creatorOnExp2SplitId = s.get("id").asLong();
+            }
+        }
+        assertTrue(creatorOnExp2SplitId > 0);
+
+        // Alice only has a PAID share on expense1 and a 0.00 UNPAID share on expense2 -> Alice can self-leave
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + alice.userId())
+                        .header("Authorization", "Bearer " + alice.token()))
+                .andExpect(status().isNoContent());
+
+        // Creator can redistribute expense1 unpaid shares (creator=100, bob=400) while keeping former member Alice's 500.00 PAID share
+        mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":100.00},{\"userId\":%d,\"shareAmount\":500.00},{\"userId\":%d,\"shareAmount\":400.00}]}",
+                                creator.userId(), alice.userId(), bob.userId())))
+                .andExpect(status().isOk());
+
+        // Removing former member Alice's PAID share remains blocked
+        mockMvc.perform(put("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits")
+                        .header("Authorization", "Bearer " + creator.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(String.format(
+                                "{\"shares\":[{\"userId\":%d,\"shareAmount\":600.00},{\"userId\":%d,\"shareAmount\":400.00}]}",
+                                creator.userId(), bob.userId())))
+                .andExpect(status().isBadRequest());
+
+        // Settle Bob's debt on expense1 via cash, leaving Bob with unpaid receivable from Creator on expense2
+        mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense1Id + "/splits/" + bobSplitId + "/cash-payments")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated());
+
+        // Bob has unpaid receivable as payer of expense2 -> cannot leave yet
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + bob.userId())
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member while other members owe unpaid shares on their expenses"));
+
+        // Creator requests payment on expense2 -> Bob becomes pending payment receiver -> blocked with pending payment message
+        MvcResult creatorPayReqRes = mockMvc.perform(post("/api/groups/" + groupId + "/expenses/" + expense2Id + "/splits/" + creatorOnExp2SplitId + "/payment-requests")
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long creatorPaymentId = objectMapper.readTree(creatorPayReqRes.getResponse().getContentAsString()).get("id").asLong();
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + bob.userId())
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Cannot remove member with pending payment requests in this group"));
+
+        // Bob confirms payment from Creator -> Bob only has UNPAID self-split (150.00) on expense2 -> creator removes Bob cleanly
+        mockMvc.perform(post("/api/groups/" + groupId + "/payments/" + creatorPaymentId + "/confirm")
+                        .header("Authorization", "Bearer " + bob.token()))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(delete("/api/groups/" + groupId + "/members/" + bob.userId())
+                        .header("Authorization", "Bearer " + creator.token()))
+                .andExpect(status().isNoContent());
+    }
+
     private record AuthSession(long userId, String token) {
     }
 }

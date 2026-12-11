@@ -293,6 +293,16 @@ public class GroupExpenseSplitServiceImpl
                     "At least one share is required");
         }
 
+        List<GroupExpenseSplit> existing =
+                new ArrayList<>(
+                        splitRepository.findByGroupExpense(expense));
+
+        Map<Long, GroupExpenseSplit> byUserId = new LinkedHashMap<>();
+
+        for (GroupExpenseSplit split : existing) {
+            byUserId.put(split.getUser().getId(), split);
+        }
+
         Map<Long, BigDecimal> requested = new LinkedHashMap<>();
 
         for (DistributionShareRequest share : shares) {
@@ -307,6 +317,16 @@ public class GroupExpenseSplitServiceImpl
                         "Duplicate participant");
             }
 
+            BigDecimal amount = money(share.getShareAmount());
+            GroupExpenseSplit existingSplit = byUserId.get(share.getUserId());
+
+            if (existingSplit != null && isPaid(existingSplit)) {
+                // Preserve already-settled shares even if their owner left the group;
+                // modification of PAID amounts is rejected after total validation below.
+                requested.put(share.getUserId(), amount);
+                continue;
+            }
+
             User participant =
                     userRepository.findById(share.getUserId())
                             .orElseThrow(() ->
@@ -315,9 +335,7 @@ public class GroupExpenseSplitServiceImpl
 
             ensureParticipant(group, participant);
 
-            requested.put(
-                    share.getUserId(),
-                    money(share.getShareAmount()));
+            requested.put(share.getUserId(), amount);
         }
 
         BigDecimal total = requested.values()
@@ -331,16 +349,6 @@ public class GroupExpenseSplitServiceImpl
             throw new IllegalArgumentException(
                     "Shares must total the expense amount of "
                             + expected.toPlainString());
-        }
-
-        List<GroupExpenseSplit> existing =
-                new ArrayList<>(
-                        splitRepository.findByGroupExpense(expense));
-
-        Map<Long, GroupExpenseSplit> byUserId = new LinkedHashMap<>();
-
-        for (GroupExpenseSplit split : existing) {
-            byUserId.put(split.getUser().getId(), split);
         }
 
         for (GroupExpenseSplit split : existing) {

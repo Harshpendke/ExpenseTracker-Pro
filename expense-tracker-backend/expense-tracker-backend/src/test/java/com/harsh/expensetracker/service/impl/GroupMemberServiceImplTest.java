@@ -3,13 +3,17 @@ package com.harsh.expensetracker.service.impl;
 import com.harsh.expensetracker.dto.GroupMemberResponse;
 import com.harsh.expensetracker.entity.ExpenseGroup;
 import com.harsh.expensetracker.entity.GroupMember;
+import com.harsh.expensetracker.entity.PaymentStatus;
 import com.harsh.expensetracker.entity.Role;
+import com.harsh.expensetracker.entity.SplitPaymentStatus;
 import com.harsh.expensetracker.entity.User;
 import com.harsh.expensetracker.exception.AccessDeniedException;
 import com.harsh.expensetracker.exception.ResourceNotFoundException;
 import com.harsh.expensetracker.exception.UserAlreadyExistsException;
 import com.harsh.expensetracker.repository.ExpenseGroupRepository;
+import com.harsh.expensetracker.repository.GroupExpenseSplitRepository;
 import com.harsh.expensetracker.repository.GroupMemberRepository;
+import com.harsh.expensetracker.repository.SplitPaymentRepository;
 import com.harsh.expensetracker.repository.UserRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +40,12 @@ class GroupMemberServiceImplTest {
 
     @Mock
     private ExpenseGroupRepository expenseGroupRepository;
+
+    @Mock
+    private GroupExpenseSplitRepository groupExpenseSplitRepository;
+
+    @Mock
+    private SplitPaymentRepository splitPaymentRepository;
 
     @Mock
     private UserRepository userRepository;
@@ -123,5 +133,105 @@ class GroupMemberServiceImplTest {
 
         authenticate(creator);
         assertThrows(AccessDeniedException.class, () -> groupMemberService.removeMember(10L, 1L));
+    }
+
+    @Test
+    void creatorCannotRemoveMemberWithUnpaidNonSelfShares() {
+        authenticate(creator);
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        GroupMember membership = GroupMember.builder().id(51L).group(group).user(member).build();
+        when(groupMemberRepository.findByGroupAndUser(group, member)).thenReturn(Optional.of(membership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidNonSelfShareForUser(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(true);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> groupMemberService.removeMember(10L, 2L));
+        assertEquals("Cannot remove member with unpaid expense shares in this group", ex.getMessage());
+        verify(groupMemberRepository, never()).delete(any());
+    }
+
+    @Test
+    void memberCannotSelfLeaveWithUnpaidNonSelfShares() {
+        authenticate(member);
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        GroupMember membership = GroupMember.builder().id(51L).group(group).user(member).build();
+        when(groupMemberRepository.findByGroupAndUser(group, member)).thenReturn(Optional.of(membership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidNonSelfShareForUser(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(true);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> groupMemberService.removeMember(10L, 2L));
+        assertEquals("Cannot remove member with unpaid expense shares in this group", ex.getMessage());
+        verify(groupMemberRepository, never()).delete(any());
+    }
+
+    @Test
+    void removalBlockedWhenMemberIsExpensePayerWithUnpaidReceivables() {
+        authenticate(creator);
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        GroupMember membership = GroupMember.builder().id(51L).group(group).user(member).build();
+        when(groupMemberRepository.findByGroupAndUser(group, member)).thenReturn(Optional.of(membership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidNonSelfShareForUser(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidReceivableForPayer(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(true);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> groupMemberService.removeMember(10L, 2L));
+        assertEquals("Cannot remove member while other members owe unpaid shares on their expenses", ex.getMessage());
+        verify(groupMemberRepository, never()).delete(any());
+    }
+
+    @Test
+    void removalBlockedWhenMemberHasPendingPaymentAsPayerOrReceiver() {
+        authenticate(member);
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        GroupMember membership = GroupMember.builder().id(51L).group(group).user(member).build();
+        when(groupMemberRepository.findByGroupAndUser(group, member)).thenReturn(Optional.of(membership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING))
+                .thenReturn(true);
+
+        IllegalArgumentException selfEx = assertThrows(IllegalArgumentException.class,
+                () -> groupMemberService.removeMember(10L, 2L));
+        assertEquals("Cannot remove member with pending payment requests in this group", selfEx.getMessage());
+
+        authenticate(creator);
+        when(userRepository.findById(3L)).thenReturn(Optional.of(otherMember));
+        GroupMember otherMembership = GroupMember.builder().id(52L).group(group).user(otherMember).build();
+        when(groupMemberRepository.findByGroupAndUser(group, otherMember)).thenReturn(Optional.of(otherMembership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, otherMember, PaymentStatus.PENDING))
+                .thenReturn(true);
+
+        IllegalArgumentException creatorEx = assertThrows(IllegalArgumentException.class,
+                () -> groupMemberService.removeMember(10L, 3L));
+        assertEquals("Cannot remove member with pending payment requests in this group", creatorEx.getMessage());
+        verify(groupMemberRepository, never()).delete(any());
+    }
+
+    @Test
+    void removalSucceedsWhenObligationsAreSettledOrOnlySelfOrZeroSharesExist() {
+        authenticate(creator);
+        when(userRepository.findById(2L)).thenReturn(Optional.of(member));
+        GroupMember membership = GroupMember.builder().id(51L).group(group).user(member).build();
+        when(groupMemberRepository.findByGroupAndUser(group, member)).thenReturn(Optional.of(membership));
+        when(splitPaymentRepository.existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidNonSelfShareForUser(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(false);
+        when(groupExpenseSplitRepository.existsUnpaidReceivableForPayer(group, member, SplitPaymentStatus.UNPAID))
+                .thenReturn(false);
+
+        groupMemberService.removeMember(10L, 2L);
+
+        verify(splitPaymentRepository).existsForGroupAndParticipantAndStatus(10L, member, PaymentStatus.PENDING);
+        verify(groupExpenseSplitRepository).existsUnpaidNonSelfShareForUser(group, member, SplitPaymentStatus.UNPAID);
+        verify(groupExpenseSplitRepository).existsUnpaidReceivableForPayer(group, member, SplitPaymentStatus.UNPAID);
+        verify(groupMemberRepository).delete(membership);
     }
 }

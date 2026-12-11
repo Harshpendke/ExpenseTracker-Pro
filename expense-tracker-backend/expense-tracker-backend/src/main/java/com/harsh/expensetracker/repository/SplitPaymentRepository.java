@@ -3,6 +3,7 @@ package com.harsh.expensetracker.repository;
 import com.harsh.expensetracker.entity.GroupExpenseSplit;
 import com.harsh.expensetracker.entity.PaymentStatus;
 import com.harsh.expensetracker.entity.SplitPayment;
+import com.harsh.expensetracker.entity.User;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -25,6 +26,15 @@ public interface SplitPaymentRepository extends JpaRepository<SplitPayment, Long
     boolean existsByExpenseRefAndStatus(
             Long expenseRef,
             PaymentStatus status);
+
+    @Query("select (count(p) > 0) from SplitPayment p " +
+            "where p.groupRef = :groupId " +
+            "and p.status = :status " +
+            "and (p.payer = :user or p.receiver = :user)")
+    boolean existsForGroupAndParticipantAndStatus(
+            @Param("groupId") Long groupId,
+            @Param("user") User user,
+            @Param("status") PaymentStatus status);
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update SplitPayment p set p.status = :rejectedStatus, p.pendingSplitId = null " +
