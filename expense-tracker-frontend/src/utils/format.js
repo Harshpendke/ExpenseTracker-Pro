@@ -104,6 +104,93 @@ export function splitPersonId(split) {
   return split?.user?.id ?? split?.userId ?? null;
 }
 
+export function getSplitDisplayState({
+  split,
+  expense,
+  pendingPayment = null,
+  isCreator = false,
+  currentUserId = null,
+}) {
+  const isPaid = (split?.paymentStatus || "UNPAID") === "PAID";
+  const personId = splitPersonId(split);
+  const paidById = expense?.paidById ?? expense?.paidBy?.id ?? null;
+  const isPayerShare =
+    personId != null &&
+    paidById != null &&
+    Number(personId) === Number(paidById);
+  const shareAmountPaise = toPaise(split?.shareAmount ?? 0);
+  const hasPositiveShare = shareAmountPaise > 0;
+  const hasPending = Boolean(pendingPayment);
+  const ownsShare =
+    personId != null &&
+    currentUserId != null &&
+    Number(personId) === Number(currentUserId);
+
+  let statusLabel = "UNPAID";
+  let badgeClass = "badge-neutral";
+  if (isPaid) {
+    statusLabel = "PAID";
+    badgeClass = "badge-ok";
+  } else if (isPayerShare) {
+    statusLabel = "PAID (PAYER)";
+    badgeClass = "badge-ok";
+  } else if (!hasPositiveShare) {
+    statusLabel = "SETTLED (₹0)";
+    badgeClass = "badge-neutral";
+  } else if (hasPending) {
+    statusLabel = "PENDING";
+    badgeClass = "badge-warn";
+  }
+
+  return {
+    isPaid,
+    isPayerShare,
+    hasPositiveShare,
+    hasPending,
+    ownsShare,
+    statusLabel,
+    badgeClass,
+    canMarkPaid: Boolean(isCreator && !isPaid && !isPayerShare && hasPositiveShare),
+    canRemoveFromSplits: Boolean(isCreator && !isPaid),
+    canShowRemoveModalPaid: Boolean(
+      isCreator && !isPaid && !isPayerShare && hasPositiveShare
+    ),
+    canRequestPay: Boolean(
+      ownsShare && !isPayerShare && hasPositiveShare && !isPaid && !hasPending
+    ),
+    isOutstandingDue: Boolean(
+      ownsShare && !isPayerShare && hasPositiveShare && !isPaid
+    ),
+  };
+}
+
+export async function runPaymentDialogAction({
+  execute,
+  refresh,
+  onSuccess,
+  onError,
+  fallbackError = "Payment action failed",
+}) {
+  let result;
+  try {
+    result = await execute();
+  } catch (err) {
+    const message = getErrorMessage(err, fallbackError);
+    if (onError) {
+      onError(message, err);
+    }
+    return { ok: false, result: null, error: message };
+  }
+
+  if (onSuccess) {
+    onSuccess(result);
+  }
+  if (refresh) {
+    await refresh(result);
+  }
+  return { ok: true, result, error: "" };
+}
+
 export function normalizeCategoryDisplay(category) {
   if (typeof category !== "string") return "Uncategorized";
   const trimmed = category.trim();

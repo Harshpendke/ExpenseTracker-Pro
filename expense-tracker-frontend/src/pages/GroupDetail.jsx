@@ -28,6 +28,8 @@ import {
   formatDate,
   formatDateTime,
   getErrorMessage,
+  getSplitDisplayState,
+  runPaymentDialogAction,
   splitPersonId,
   splitPersonName,
 } from "../utils/format";
@@ -82,8 +84,11 @@ function GroupDetail() {
   const [savingDistribution, setSavingDistribution] = useState(false);
   const [newParticipantId, setNewParticipantId] = useState("");
   const [pendingCash, setPendingCash] = useState(null);
+  const [cashError, setCashError] = useState("");
   const [pendingPay, setPendingPay] = useState(null);
+  const [payError, setPayError] = useState("");
   const [pendingDecision, setPendingDecision] = useState(null);
+  const [decisionError, setDecisionError] = useState("");
   const [removeChoice, setRemoveChoice] = useState(null);
 
   const [working, setWorking] = useState(false);
@@ -147,6 +152,57 @@ function GroupDetail() {
       setLoading(false);
     }
   }, [groupId]);
+
+  const refreshPaymentData = useCallback(
+    async (expenseId) => {
+      try {
+        const requests = [
+          getGroupSettlements(groupId),
+          getGroupPayments(groupId),
+        ];
+        if (expenseId != null) {
+          requests.push(getExpenseSplits(groupId, expenseId));
+        }
+
+        const [settlementResult, paymentResult, splitResult] =
+          await Promise.allSettled(requests);
+
+        if (settlementResult.status === "fulfilled") {
+          setSettlements(settlementResult.value.data || []);
+        }
+        if (paymentResult.status === "fulfilled") {
+          setPayments(paymentResult.value.data || []);
+        }
+        if (expenseId != null && splitResult?.status === "fulfilled") {
+          setSplitsByExpense((prev) => ({
+            ...prev,
+            [expenseId]: splitResult.value.data || [],
+          }));
+        }
+
+        const refreshFailed =
+          settlementResult.status === "rejected" ||
+          paymentResult.status === "rejected" ||
+          (expenseId != null && splitResult?.status === "rejected");
+
+        if (refreshFailed) {
+          setError(
+            "Payment saved, but some updated balances could not be refreshed automatically."
+          );
+        } else {
+          setError("");
+        }
+      } catch (err) {
+        setError(
+          getErrorMessage(
+            err,
+            "Payment saved, but updated balances could not be refreshed."
+          )
+        );
+      }
+    },
+    [groupId]
+  );
 
   useEffect(() => {
     load();
@@ -353,60 +409,65 @@ function GroupDetail() {
 
   const handleMarkCashPaid = async () => {
     setWorking(true);
+    setCashError("");
 
-    try {
-      await markSplitPaidCash(
-        groupId,
-        pendingCash.expenseId,
-        pendingCash.splitId
-      );
-      setPendingCash(null);
-      setRemoveChoice(null);
-      await load();
-    } catch (err) {
-      setError(getErrorMessage(err, "Unable to mark this share as paid"));
-      setPendingCash(null);
-    } finally {
-      setWorking(false);
-    }
+    const targetExpenseId = pendingCash.expenseId;
+    await runPaymentDialogAction({
+      execute: () =>
+        markSplitPaidCash(groupId, pendingCash.expenseId, pendingCash.splitId),
+      fallbackError: "Unable to mark this share as paid",
+      onSuccess: () => {
+        setPendingCash(null);
+        setRemoveChoice(null);
+      },
+      refresh: () => refreshPaymentData(targetExpenseId),
+      onError: (message) => {
+        setCashError(message);
+      },
+    });
+    setWorking(false);
   };
 
   const handleRequestPayment = async () => {
     setWorking(true);
+    setPayError("");
 
-    try {
-      await requestSplitPayment(
-        groupId,
-        pendingPay.expenseId,
-        pendingPay.splitId
-      );
-      setPendingPay(null);
-      await load();
-    } catch (err) {
-      setError(getErrorMessage(err, "Unable to create the payment request"));
-      setPendingPay(null);
-    } finally {
-      setWorking(false);
-    }
+    const targetExpenseId = pendingPay.expenseId;
+    await runPaymentDialogAction({
+      execute: () =>
+        requestSplitPayment(groupId, pendingPay.expenseId, pendingPay.splitId),
+      fallbackError: "Unable to create the payment request",
+      onSuccess: () => {
+        setPendingPay(null);
+      },
+      refresh: () => refreshPaymentData(targetExpenseId),
+      onError: (message) => {
+        setPayError(message);
+      },
+    });
+    setWorking(false);
   };
 
   const handlePaymentDecision = async () => {
     setWorking(true);
+    setDecisionError("");
 
-    try {
-      if (pendingDecision.action === "confirm") {
-        await confirmSplitPayment(groupId, pendingDecision.payment.id);
-      } else {
-        await rejectSplitPayment(groupId, pendingDecision.payment.id);
-      }
-      setPendingDecision(null);
-      await load();
-    } catch (err) {
-      setError(getErrorMessage(err, "Unable to update the payment request"));
-      setPendingDecision(null);
-    } finally {
-      setWorking(false);
-    }
+    const targetExpenseId = pendingDecision.payment.expenseId;
+    await runPaymentDialogAction({
+      execute: () =>
+        pendingDecision.action === "confirm"
+          ? confirmSplitPayment(groupId, pendingDecision.payment.id)
+          : rejectSplitPayment(groupId, pendingDecision.payment.id),
+      fallbackError: "Unable to update the payment request",
+      onSuccess: () => {
+        setPendingDecision(null);
+      },
+      refresh: () => refreshPaymentData(targetExpenseId),
+      onError: (message) => {
+        setDecisionError(message);
+      },
+    });
+    setWorking(false);
   };
 
   if (loading) {
@@ -653,9 +714,12 @@ function GroupDetail() {
           const splits = splitsByExpense[expense.id] || [];
           return !splits.some(
             (split) =>
-              Number(splitPersonId(split)) === Number(user?.id) &&
-              (split.paymentStatus || "UNPAID") !== "PAID" &&
-              Number(expense.paidById) !== Number(user?.id)
+              getSplitDisplayState({
+                split,
+                expense,
+                isCreator,
+                currentUserId: user?.id,
+              }).isOutstandingDue
           );
         }) ? (
           <p className="muted">You have no unpaid shares in this group.</p>
@@ -676,9 +740,12 @@ function GroupDetail() {
                   (splitsByExpense[expense.id] || [])
                     .filter(
                       (split) =>
-                        Number(splitPersonId(split)) === Number(user?.id) &&
-                        (split.paymentStatus || "UNPAID") !== "PAID" &&
-                        Number(expense.paidById) !== Number(user?.id)
+                        getSplitDisplayState({
+                          split,
+                          expense,
+                          isCreator,
+                          currentUserId: user?.id,
+                        }).isOutstandingDue
                     )
                     .map((split) => {
                       const pending = payments.find(
@@ -708,14 +775,15 @@ function GroupDetail() {
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
-                                onClick={() =>
+                                onClick={() => {
+                                  setPayError("");
                                   setPendingPay({
                                     expenseId: expense.id,
                                     splitId: split.id,
                                     title: expense.title,
                                     amount: split.shareAmount,
-                                  })
-                                }
+                                  });
+                                }}
                               >
                                 Pay
                               </button>
@@ -771,24 +839,26 @@ function GroupDetail() {
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
-                            onClick={() =>
+                            onClick={() => {
+                              setDecisionError("");
                               setPendingDecision({
                                 payment,
                                 action: "confirm",
-                              })
-                            }
+                              });
+                            }}
                           >
                             Confirm received
                           </button>
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
-                            onClick={() =>
+                            onClick={() => {
+                              setDecisionError("");
                               setPendingDecision({
                                 payment,
                                 action: "reject",
-                              })
-                            }
+                              });
+                            }}
                           >
                             Reject
                           </button>
@@ -891,54 +961,48 @@ function GroupDetail() {
 
                       <tbody>
                         {splits.map((split) => {
-                          const paid =
-                            (split.paymentStatus || "UNPAID") === "PAID";
-                          const ownsShare =
-                            Number(splitPersonId(split)) === Number(user?.id);
-                          const owesSomeoneElse =
-                            Number(expense.paidById) !== Number(user?.id);
                           const pending = payments.find(
                             (payment) =>
                               payment.splitId === split.id &&
                               payment.status === "PENDING"
                           );
+                          const splitState = getSplitDisplayState({
+                            split,
+                            expense,
+                            pendingPayment: pending,
+                            isCreator,
+                            currentUserId: user?.id,
+                          });
 
                           return (
                             <tr key={split.id}>
                               <td>{splitPersonName(split)}</td>
                               <td>{formatCurrency(split.shareAmount)}</td>
                               <td>
-                                <span
-                                  className={`badge ${
-                                    paid
-                                      ? "badge-ok"
-                                      : pending
-                                        ? "badge-warn"
-                                        : "badge-neutral"
-                                  }`}
-                                >
-                                  {paid ? "PAID" : pending ? "PENDING" : "UNPAID"}
+                                <span className={`badge ${splitState.badgeClass}`}>
+                                  {splitState.statusLabel}
                                 </span>
                               </td>
                               <td>
                                 <div className="row-actions">
-                                  {isCreator && !paid && (
+                                  {splitState.canMarkPaid && (
                                     <button
                                       type="button"
                                       className="btn btn-primary btn-sm"
-                                      onClick={() =>
+                                      onClick={() => {
+                                        setCashError("");
                                         setPendingCash({
                                           expenseId: expense.id,
                                           splitId: split.id,
                                           name: splitPersonName(split),
                                           amount: split.shareAmount,
-                                        })
-                                      }
+                                        });
+                                      }}
                                     >
                                       Mark Paid
                                     </button>
                                   )}
-                                  {isCreator && !paid && (
+                                  {splitState.canRemoveFromSplits && (
                                     <button
                                       type="button"
                                       className="btn btn-danger btn-sm"
@@ -947,31 +1011,30 @@ function GroupDetail() {
                                           expense,
                                           split,
                                           name: splitPersonName(split),
+                                          canMarkPaid: splitState.canShowRemoveModalPaid,
                                         })
                                       }
                                     >
                                       Remove
                                     </button>
                                   )}
-                                  {ownsShare &&
-                                    owesSomeoneElse &&
-                                    !paid &&
-                                    !pending && (
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary btn-sm"
-                                        onClick={() =>
-                                          setPendingPay({
-                                            expenseId: expense.id,
-                                            splitId: split.id,
-                                            title: expense.title,
-                                            amount: split.shareAmount,
-                                          })
-                                        }
-                                      >
-                                        Pay
-                                      </button>
-                                    )}
+                                  {splitState.canRequestPay && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      onClick={() => {
+                                        setPayError("");
+                                        setPendingPay({
+                                          expenseId: expense.id,
+                                          splitId: split.id,
+                                          title: expense.title,
+                                          amount: split.shareAmount,
+                                        });
+                                      }}
+                                    >
+                                      Pay
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -1228,8 +1291,9 @@ function GroupDetail() {
           onClose={() => setRemoveChoice(null)}
         >
           <p className="muted">
-            {removeChoice.name} can be marked paid without changing other
-            shares, or removed so you can adjust the remaining amounts yourself.
+            {removeChoice.canMarkPaid
+              ? `${removeChoice.name} can be marked paid without changing other shares, or removed so you can adjust the remaining amounts yourself.`
+              : `Remove ${removeChoice.name} from the split distribution so you can adjust the remaining amounts yourself.`}
           </p>
           <div className="form-actions">
             <button
@@ -1239,21 +1303,24 @@ function GroupDetail() {
             >
               Cancel
             </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setPendingCash({
-                  expenseId: removeChoice.expense.id,
-                  splitId: removeChoice.split.id,
-                  name: removeChoice.name,
-                  amount: removeChoice.split.shareAmount,
-                });
-                setRemoveChoice(null);
-              }}
-            >
-              Paid
-            </button>
+            {removeChoice.canMarkPaid && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setCashError("");
+                  setPendingCash({
+                    expenseId: removeChoice.expense.id,
+                    splitId: removeChoice.split.id,
+                    name: removeChoice.name,
+                    amount: removeChoice.split.shareAmount,
+                  });
+                  setRemoveChoice(null);
+                }}
+              >
+                Paid
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-danger"
@@ -1305,8 +1372,12 @@ function GroupDetail() {
         <ConfirmDialog
           title="Mark paid"
           message={`Record ${formatCurrency(pendingCash.amount)} from ${pendingCash.name} as cash received? Other shares stay unchanged.`}
+          error={cashError}
           loading={working}
-          onCancel={() => setPendingCash(null)}
+          onCancel={() => {
+            setPendingCash(null);
+            setCashError("");
+          }}
           onConfirm={handleMarkCashPaid}
         />
       )}
@@ -1315,8 +1386,12 @@ function GroupDetail() {
         <ConfirmDialog
           title="Request payment"
           message={`Send a payment request for ${pendingPay.title} (${formatCurrency(pendingPay.amount)})? This stays unpaid until the receiver confirms.`}
+          error={payError}
           loading={working}
-          onCancel={() => setPendingPay(null)}
+          onCancel={() => {
+            setPendingPay(null);
+            setPayError("");
+          }}
           onConfirm={handleRequestPayment}
         />
       )}
@@ -1333,8 +1408,12 @@ function GroupDetail() {
               ? `Confirm ${formatCurrency(pendingDecision.payment.amount)} from ${pendingDecision.payment.payerName}? Their share will be marked paid.`
               : `Reject the request from ${pendingDecision.payment.payerName}? Their share stays unpaid.`
           }
+          error={decisionError}
           loading={working}
-          onCancel={() => setPendingDecision(null)}
+          onCancel={() => {
+            setPendingDecision(null);
+            setDecisionError("");
+          }}
           onConfirm={handlePaymentDecision}
         />
       )}
